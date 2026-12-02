@@ -166,6 +166,8 @@ fn cli_parses_grep_context_lines() {
         "grep",
         "--uri",
         "viking://resources",
+        "-u",
+        "viking://~/resources",
         "-a",
         "2",
         "-b",
@@ -176,10 +178,12 @@ fn cli_parses_grep_context_lines() {
 
     match cli.command {
         Commands::Grep {
+            uri,
             after_context,
             before_context,
             ..
         } => {
+            assert_eq!(uri, ["viking://resources", "viking://~/resources"]);
             assert_eq!(after_context, 2);
             assert_eq!(before_context, 3);
         }
@@ -783,7 +787,8 @@ fn append_time_filter_params_only_emits_after_and_before() {
 #[test]
 fn compile_creation_and_named_execution_are_distinct() {
     assert!(Cli::try_parse_from(["ov", "compile", "--compile-name=-demo"]).is_err());
-    for name in ["research-summary", "_summary"] {
+    assert!(Cli::try_parse_from(["ov", "compile", "--compile-name", &"汉".repeat(33)]).is_err());
+    for name in ["research-summary", "_summary", &"𠀀".repeat(32)] {
         let parsed = Cli::try_parse_from(["ov", "compile", "--compile-name", name]).unwrap();
         assert!(
             matches!(parsed.command, Commands::Compile { compile_name: Some(value), .. } if value == name)

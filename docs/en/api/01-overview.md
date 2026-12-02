@@ -413,6 +413,7 @@ This catalog follows the routes actually mounted by the server. Each group headi
 | POST | `/api/v1/skills/find` | Search skills |
 | POST | `/api/v1/skills/validate` | Validate skill data |
 | GET | `/api/v1/skills/{skill_name}` | Get a skill |
+| GET | `/api/v1/skills/{skill_name}/audit` | Get skill ownership and change history |
 | PUT | `/api/v1/skills/{skill_name}` | Update a skill |
 | DELETE | `/api/v1/skills/{skill_name}` | Delete a skill |
 
@@ -448,6 +449,7 @@ This catalog follows the routes actually mounted by the server. Each group headi
 | GET | `/api/v1/sessions/{session_id}/tool-results/{tool_result_id}/search` | Search within a tool result |
 | GET | `/api/v1/sessions/{session_id}/context` | Get assembled context |
 | GET | `/api/v1/sessions/{session_id}/archives/{archive_id}` | Get a session archive |
+| POST | `/api/v1/sessions/history` | Search, read or overview the saved history (model-facing text) |
 | DELETE | `/api/v1/sessions/{session_id}` | Delete a session |
 | POST | `/api/v1/sessions/{session_id}/commit` | Archive a session and extract memory |
 | POST | `/api/v1/sessions/{session_id}/archives/{archive_id}/retry` | Retry a failed or ownerless session archive |
@@ -501,6 +503,7 @@ This catalog follows the routes actually mounted by the server. Each group headi
 | POST | `/api/v1/pack/import` | Import an `.ovpack` |
 | POST | `/api/v1/pack/backup` | Back up public scopes |
 | POST | `/api/v1/pack/restore` | Restore a backup package |
+| GET | `/api/v1/pack/download/{task_id}` | Download the `.ovpack` from an asynchronous export or backup |
 
 ### [Background Tasks](17-tasks.md), [Runtime Observer](18-observer.md), and [Metrics](09-metrics.md)
 
@@ -555,6 +558,8 @@ This catalog follows the routes actually mounted by the server. Each group headi
 | PATCH | `/api/v1/user-settings/add-locations` | Update current-user add locations (deprecated) |
 | DELETE | `/api/v1/user-settings/add-locations` | Clear current-user add-location overrides (deprecated) |
 | DELETE | `/api/v1/admin/accounts/{account_id}/users/{user_id}` | Remove a user |
+| GET | `/api/v1/admin/accounts/{account_id}/users/{user_id}/frozen-file` | Get membership in the account frozen file list; required query `path` |
+| PUT | `/api/v1/admin/accounts/{account_id}/users/{user_id}/frozen-file` | Freeze or unfreeze a USER file |
 | PUT | `/api/v1/admin/accounts/{account_id}/users/{user_id}/role` | Change a user's role between USER and ADMIN |
 | POST | `/api/v1/admin/accounts/{account_id}/users/{user_id}/key` | Regenerate a user key |
 | POST | `/api/v1/admin/accounts/{account_id}/groups` | Create a group |
@@ -566,6 +571,7 @@ This catalog follows the routes actually mounted by the server. Each group headi
 | GET | `/api/v1/privacy-configs` | List privacy configuration categories |
 | GET | `/api/v1/privacy-configs/tree` | List current targets and field metadata as a tree without values |
 | POST | `/api/v1/privacy-configs/scan` | Scan or repair registered values in content |
+| POST | `/api/v1/privacy-configs/seal` | Replace registered values in texts with references, optionally enrolling new tokens |
 | GET | `/api/v1/privacy-configs/{category}` | List category targets |
 | GET | `/api/v1/privacy-configs/{category}/{target_key}` | Get the active configuration |
 | GET | `/api/v1/privacy-configs/{category}/{target_key}/fields` | List safe active-field metadata without values |
@@ -597,6 +603,7 @@ When the gateway runs inside the server, use the server's port; when it runs sta
 | GET | `/gateway/admin/upstreams` | List the account's upstreams |
 | PUT / DELETE | `/gateway/admin/upstreams/{identifier}` | Create/replace or delete an upstream |
 | POST | `/gateway/admin/upstreams/{identifier}/test` | Test an upstream connection or model |
+| POST | `/gateway/admin/upstreams/{identifier}/models` | Fetch model IDs using saved upstream settings |
 | POST | `/gateway/admin/upstreams/import-vlm` | Import the server's VLM settings as upstreams (embedded only) |
 | GET | `/gateway/admin/policies` | List the account's context profiles |
 | PUT / DELETE | `/gateway/admin/policies/{identifier}` | Create/replace or delete a context profile |

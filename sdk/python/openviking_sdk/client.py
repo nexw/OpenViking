@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Beijing Volcano Engine Technology Co., Ltd.
-# SPDX-License-Identifier: AGPL-3.0
+# SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
 
@@ -1852,7 +1852,7 @@ class AsyncHTTPClient:
 
     async def grep(
         self,
-        uri: str,
+        uri: Union[str, List[str]],
         pattern: str,
         case_insensitive: bool = False,
         node_limit: int = 256,
@@ -1862,7 +1862,7 @@ class AsyncHTTPClient:
         level_limit: Optional[int] = None,
     ) -> Dict[str, Any]:
         request_json = {
-            "uri": VikingURI.normalize(uri),
+            "uri": self._normalize_target_uri(uri),
             "pattern": pattern,
             "case_insensitive": case_insensitive,
             "node_limit": node_limit,
@@ -1881,7 +1881,7 @@ class AsyncHTTPClient:
     async def glob(
         self,
         pattern: str,
-        uri: str = "viking://",
+        uri: Union[str, List[str]] = "viking://",
         node_limit: int = 256,
         extra_fields: Optional[List[str]] = None,
         tags: Optional[List[str]] = None,
@@ -1889,7 +1889,7 @@ class AsyncHTTPClient:
     ) -> Dict[str, Any]:
         json_body: Dict[str, Any] = {
             "pattern": pattern,
-            "uri": VikingURI.normalize(uri),
+            "uri": self._normalize_target_uri(uri),
             "node_limit": node_limit,
         }
         if extra_fields is not None:
@@ -2703,7 +2703,7 @@ class AsyncHTTPClient:
 
         # Binary branch: server sets application/octet-stream + X-Snapshot-* headers.
         content_type = response.headers.get("content-type", "")
-        if content_type.startswith("application/octet-stream"):
+        if response.is_success and content_type.startswith("application/octet-stream"):
             return {
                 "oid": response.headers.get("x-snapshot-oid", ""),
                 "size": int(response.headers.get("x-snapshot-size", "0")),
@@ -2717,10 +2717,11 @@ class AsyncHTTPClient:
         *,
         branch: str = "main",
         limit: int = 20,
+        offset: int = 0,
         paths: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
-        """Walk commit history newest-first."""
-        params: Dict[str, Any] = {"branch": branch, "limit": limit}
+        """Walk commit history newest-first, skipping ``offset`` matches."""
+        params: Dict[str, Any] = {"branch": branch, "limit": limit, "offset": offset}
         if paths:
             params["paths"] = paths
         response = await self._request(
@@ -3497,7 +3498,7 @@ class SyncHTTPClient:
 
     def grep(
         self,
-        uri: str,
+        uri: Union[str, List[str]],
         pattern: str,
         case_insensitive: bool = False,
         node_limit: int = 256,
@@ -3522,7 +3523,7 @@ class SyncHTTPClient:
     def glob(
         self,
         pattern: str,
-        uri: str = "viking://",
+        uri: Union[str, List[str]] = "viking://",
         node_limit: int = 256,
         extra_fields: Optional[List[str]] = None,
         tags: Optional[List[str]] = None,
@@ -3958,9 +3959,10 @@ class AsyncHTTPSnapshotNamespace:
         *,
         branch: str = "main",
         limit: int = 20,
+        offset: int = 0,
         paths: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
-        return await self._client.git_log(branch=branch, limit=limit, paths=paths)
+        return await self._client.git_log(branch=branch, limit=limit, offset=offset, paths=paths)
 
     async def diff(
         self,
@@ -4064,9 +4066,10 @@ class SyncHTTPSnapshotNamespace:
         *,
         branch: str = "main",
         limit: int = 20,
+        offset: int = 0,
         paths: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
-        return run_async(self._ns().log(branch=branch, limit=limit, paths=paths))
+        return run_async(self._ns().log(branch=branch, limit=limit, offset=offset, paths=paths))
 
     def diff(
         self,

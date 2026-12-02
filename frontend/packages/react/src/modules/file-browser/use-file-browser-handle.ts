@@ -9,7 +9,7 @@ import type { ForwardedRef, RefObject } from 'react';
 import type { FileTreeHandle } from '../../components/file-tree/index.js';
 import type { FileBrowserApi } from './file-browser-state-types.js';
 import type { FileBrowserHandle } from './types.js';
-import { toError } from './fs-errors.js';
+import { toError } from '../../shared/request/fs-errors.js';
 
 import { resolveResourceNavigation } from './resource-navigation.js';
 
@@ -24,15 +24,26 @@ export function useFileBrowserHandle(
   rootUri: string,
   controlledUri: string | undefined,
   reportedUri: RefObject<string | undefined>,
+  choosePackFile: FileBrowserHandle['choosePackFile'],
+  confirmLeave: FileBrowserHandle['confirmLeave'],
+  restoreSelection: boolean,
 ) {
   const treeRef = useRef<FileTreeHandle>(null);
   const treeScrollRef = useRef<HTMLDivElement>(null);
   const active = useRef<ScrollRequest | null>(null);
   const [scroll, setScroll] = useState<ScrollRequest | null>(null);
   const { openResource: open, reveal, cancelReveal } = browser.actions;
-  const { rows, currentUri, selectedId, identifyUri, isReady } = browser;
+  const {
+    rows,
+    currentUri,
+    selectedId,
+    identifyUri,
+    isReady,
+    confirmNavigation,
+  } = browser;
   const previousUri = useRef(controlledUri);
-  const pendingUri = useRef<string | undefined>(undefined);
+  const pendingUri = useRef(restoreSelection ? controlledUri : undefined);
+  const preserveInitialExpansion = useRef(restoreSelection);
   const cancelScroll = useCallback(() => {
     active.current?.resolve(false);
     active.current = null;
@@ -63,37 +74,47 @@ export function useFileBrowserHandle(
     [cancelScroll],
   );
   const openResource = useCallback<FileBrowserHandle['openResource']>(
-    (uri, options) =>
-      navigate(
+    async (uri, options) => {
+      const decision = confirmNavigation(uri);
+      if (decision !== true && !(await decision)) return false;
+      return navigate(
         resolveResourceNavigation(uri).uri,
         () => open(uri, options),
         options?.reveal !== false,
-      ),
-    [navigate, open],
+      );
+    },
+    [confirmNavigation, navigate, open],
   );
-  useImperativeHandle(ref, () => ({ openResource }), [openResource]);
+  useImperativeHandle(
+    ref,
+    () => ({ openResource, choosePackFile, confirmLeave }),
+    [openResource, choosePackFile, confirmLeave],
+  );
   // Sync the tree with a selection committed by an external owner. The host
   // can change the prop without a FileBrowser event. A newer selection or
   // scope supersedes the outstanding navigation and scroll.
   useEffect(() => {
     if (previousUri.current !== controlledUri) {
       previousUri.current = controlledUri;
+      preserveInitialExpansion.current = false;
       const fromBrowser =
         controlledUri !== undefined && reportedUri.current === controlledUri;
       reportedUri.current = undefined;
       pendingUri.current = undefined;
       if (fromBrowser) return;
-      if (!controlledUri || !isReady) {
-        cancelReveal();
-        cancelScroll();
-      }
+      cancelReveal();
+      cancelScroll();
       pendingUri.current = controlledUri || undefined;
     }
     const target = pendingUri.current;
     if (!target || !isReady) return;
     pendingUri.current = undefined;
     // The preview already follows the prop. Listing failures are rendered in the tree.
-    void navigate(target, () => reveal(target)).catch(() => {});
+    const preserveExpansion = preserveInitialExpansion.current;
+    preserveInitialExpansion.current = false;
+    void navigate(target, () => reveal(target, preserveExpansion)).catch(
+      () => {},
+    );
   }, [
     controlledUri,
     isReady,

@@ -56,7 +56,7 @@ for (const directory of [true, false]) {
                   { status: 409 },
                 ),
               )
-            : ok({ result: 'noop' });
+            : ok({ result: directory ? 'noop' : 'created' });
         }
       },
       [{ to: target }],
@@ -89,7 +89,14 @@ for (const directory of [true, false]) {
       await click(button('Confirm restore', confirmation()));
       assert.match(notificationContent()?.textContent ?? '', /File changed/);
       assert.ok(confirmation());
-      assert.equal(fetch.countOf('/api/v1/snapshot/versions'), 2);
+      assert.equal(
+        fetch.calls.filter(
+          (call) =>
+            call.path.endsWith('/snapshot/versions') &&
+            call.query.limit === '100',
+        ).length,
+        2,
+      );
       assert.equal(fetch.countOf('/api/v1/snapshot/restore'), 1);
       blocked = false;
       if (!directory) {
@@ -98,7 +105,15 @@ for (const directory of [true, false]) {
       }
       await click(button('Confirm restore', confirmation()));
       assert.equal(confirmation(), undefined);
-      assert.match(workflow().textContent, /no new version was created/);
+      const success = () =>
+        [...document.querySelectorAll('.ov-toast--success')].map(
+          (node) => node.textContent,
+        );
+      assert.deepEqual(success(), [
+        directory
+          ? 'The selected version matches the current file. No new version was created.'
+          : 'Restore completed.',
+      ]);
       const writes = fetch.calls.filter((call) =>
         call.path.endsWith('/snapshot/restore'),
       );
