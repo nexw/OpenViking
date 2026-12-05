@@ -286,7 +286,7 @@ test('runtimes: a Pi with no model points the user at ovsa pi', async () => {
     execFileImpl: async () => ({ stdout: 'No models available.\n' }),
   });
   assert.deepEqual(runtimes.map(({ id, available }) => [id, available]), [
-    ['codex', false], ['claude', false], ['pi', false], ['traex', false], ['opencode', false], ['agy', false], ['dsh', false], ['copilot', false], ['droid', false],
+    ['codex', false], ['claude', false], ['pi', false], ['traex', false], ['opencode', false], ['agy', false], ['qoder', false], ['dsh', false], ['copilot', false], ['droid', false],
   ]);
   assert.match(runtimes[2].note, /ovsa pi/);
 });
