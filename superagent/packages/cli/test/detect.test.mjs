@@ -202,6 +202,7 @@ test('runtimes: installed and logged-in CLIs are offered, the rest say what is m
     { id: 'traex', available: false, model: 'traex' },
     { id: 'opencode', available: false, model: 'opencode' },
     { id: 'agy', available: false, model: 'agy' },
+    { id: 'qoder', available: false, model: 'qoder' },
     { id: 'dsh', available: false, model: 'dsh' },
     { id: 'copilot', available: false, model: 'copilot' },
     { id: 'droid', available: false, model: 'droid' },
