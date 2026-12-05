@@ -572,6 +572,12 @@ export class QoderAgent {
 
   async _pumpLoop() {
     while (!this.stopping && !this.sessionRotation && this.queue.length > 0) {
+      // A batch never joins a live turn: the CLI answers every user message
+      // with its own result, so input pushed mid-turn is settled by the
+      // running turn's result and its own result then has no turn to end.
+      // The catalog declares queue-next-turn; the pump resumes from
+      // _completeTurn once the turn is over.
+      if (this.turnActive) return;
       if (!this.query) {
         try {
           await this._openQuery();
@@ -589,8 +595,7 @@ export class QoderAgent {
         continue;
       }
 
-      const wasActive = this.turnActive;
-      const owner = wasActive ? this.activeOwner : Object.freeze({
+      const owner = Object.freeze({
         runtime: this.runtime,
         authorityToken: this.authorityToken,
         sessionId: this.sessionId,
@@ -605,12 +610,10 @@ export class QoderAgent {
 
       this.needsHistoryPrefix = false;
       this.deliveredThroughSeq = Math.max(this.deliveredThroughSeq, prepared.deliveredThroughSeq);
-      if (!wasActive) {
-        this.activeOwner = owner;
-        this.turnStartedAtMs = Date.now();
-        this.turnUsage = null;
-        this.turnActive = true;
-      }
+      this.activeOwner = owner;
+      this.turnStartedAtMs = Date.now();
+      this.turnUsage = null;
+      this.turnActive = true;
       this.activeItems.push(...items);
     }
   }
@@ -707,9 +710,16 @@ export class QoderAgent {
   }
 
   async interruptTurn() {
-    if (!this.turnActive) return;
-    const inboundSeqs = this._activeSeqs();
-    const receipts = receiptIds(this.activeItems);
+    // Input that waited for this turn goes with it: the runtime holds nothing
+    // after an interrupt, and a non-empty queue would block session rotation.
+    const queued = this.queue.splice(0).flat();
+    if (!this.turnActive && queued.length === 0) return;
+    const wasActive = this.turnActive;
+    const inboundSeqs = [...new Set([
+      ...this._activeSeqs(),
+      ...queued.map((item) => item.seq).filter((seq) => seq != null),
+    ])];
+    const receipts = receiptIds([...this.activeItems, ...queued]);
     this.activeItems.splice(0);
     this.activeOwner = null;
     this.turnActive = false;
@@ -726,7 +736,7 @@ export class QoderAgent {
     this.deliveredThroughSeq = this.syncedThroughSeq;
     // Closing the Query keeps the transcript; the next batch reopens it with
     // `resume`, which is the only way to stop work that ignores interrupt().
-    await this._dropQuery();
+    if (wasActive) await this._dropQuery();
     this._resolveIdleWaiters();
   }
 

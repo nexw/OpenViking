@@ -299,10 +299,13 @@ export const RUNTIME_CATALOG = Object.freeze({
     // Reasoning depth is a per-model thinking parameter, not a daemon-side
     // effort selector, so /effort is not offered for this runtime.
     efforts: [],
+    // Input arriving during a turn waits for the next one: the CLI answers
+    // each user message with its own result, so a message pushed mid-turn
+    // would be settled by the running turn's result (measured on 1.1.104).
     capabilities: {
       modelCatalog: 'dynamic',
       effortControl: 'unsupported',
-      activeInput: 'steer',
+      activeInput: 'queue-next-turn',
       scopePolicy: 'any',
       outputOwnership: 'runtime',
       sessionAuthority: 'preserve-process',

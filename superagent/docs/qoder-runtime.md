@@ -54,7 +54,9 @@ compatibility.
 - The `personal_agent` MCP server is attached over stdio, `permissionMode` is
   `bypassPermissions` (no terminal can answer a prompt) and `AskUserQuestion` is
   disallowed.
-- Input arriving during a turn is steered into that turn. `stop` soft-cancels
+- Input arriving during a turn waits for the next one: the SDK answers every
+  user message with its own result, so a second message cannot join a live
+  turn. `stop` soft-cancels
   with `interrupt()` and settles from the CLI's `result`; a hard interrupt closes
   the query and reopens it with `resume`, keeping the session. `/new` and
   session rotation open a fresh session, or resume the retained one.

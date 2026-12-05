@@ -121,7 +121,7 @@ describe('runtime catalog', () => {
     assert.deepEqual(getRuntimeDefinition('qoder').capabilities, {
       modelCatalog: 'dynamic',
       effortControl: 'unsupported',
-      activeInput: 'steer',
+      activeInput: 'queue-next-turn',
       scopePolicy: 'any',
       outputOwnership: 'runtime',
       sessionAuthority: 'preserve-process',

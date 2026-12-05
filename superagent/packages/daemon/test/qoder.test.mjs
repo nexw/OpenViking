@@ -358,19 +358,27 @@ describe('qoder runtime', () => {
     }
   });
 
-  it('steers input arriving mid-turn and refuses claim-if-idle while busy', async () => {
-    const { agent, state } = await startedAgent();
+  it('queues input arriving mid-turn until the turn ends and refuses claim-if-idle while busy', async () => {
+    const { agent, state, events } = await startedAgent();
     try {
       agent.deliverBatch([{ text: 'first', seq: 1 }]);
       await until(() => state.inputs.length === 1, { label: 'first input' });
       assert.equal(agent.tryStartBatch([{ text: 'second', seq: 2 }]), false);
 
       agent.deliverBatch([{ text: 'second', seq: 2 }]);
-      await until(() => state.inputs.length === 2, { label: 'steering input' });
+      await delay(10);
+      assert.equal(state.inputs.length, 1, 'the second batch waits for the turn to end');
+      assert.equal(agent.state.activeTurn, 1);
+      assert.equal(agent.state.queued, 1);
+
+      state.queries[0].push({ type: 'result', subtype: 'success', is_error: false });
+      await until(() => state.inputs.length === 2, { label: 'second input after the result' });
+      assert.deepEqual(events.succeeded.map((event) => event.inboundSeqs), [[1]]);
       assert.equal(agent.state.activeTurn, 1);
 
       state.queries[0].push({ type: 'result', subtype: 'success', is_error: false });
       await agent.whenIdle();
+      assert.deepEqual(events.succeeded.map((event) => event.inboundSeqs), [[1], [2]]);
       assert.equal(agent.state.activeTurn, 0);
       assert.equal(agent.state.queued, 0);
     } finally {
@@ -401,6 +409,28 @@ describe('qoder runtime', () => {
       await until(() => state.inputs.length === 3, { label: 'resumed input' });
       state.queries[1].push({ type: 'result', subtype: 'success', is_error: false });
       await agent.whenIdle();
+    } finally {
+      await agent.stop();
+    }
+  });
+
+  it('abandons queued input on hard interrupt and rotates with an empty queue', async () => {
+    const { agent, state, events } = await startedAgent();
+    try {
+      agent.deliverBatch([{ text: 'first', seq: 1 }]);
+      await until(() => state.inputs.length === 1, { label: 'first input' });
+      agent.deliverBatch([{ text: 'second', seq: 2, receiptId: 'r2' }]);
+      await delay(10);
+      assert.equal(state.inputs.length, 1, 'the second batch waits for the turn');
+
+      await agent.interruptTurn();
+      assert.deepEqual(events.abandoned[0].inboundSeqs, [1, 2]);
+      assert.deepEqual(events.abandoned[0].receiptIds, ['r2']);
+      assert.equal(agent.state.queued, 0);
+      assert.equal(agent.state.activeTurn, 0);
+
+      const fresh = await agent.rotateSession({ resume: false });
+      assert.equal(fresh, 'sid-2');
     } finally {
       await agent.stop();
     }
