@@ -214,32 +214,75 @@ export function createQoderDriver({ config, logger, host, timeouts, probe }) {
     turnFailure(turn, message);
     turnUsage(turn, message);
     attached.turn = null;
+    const held = [];
     if (!turn.error) {
-      // A run that answered has drained what it held: the worker reads a queued
+      // A run that answered has drained what it read: the worker reads a queued
       // message before its next model request, so a steer with no lifecycle of
-      // its own went into this turn. A turn that ended on an error may not have:
-      // those stay unseen, and the engine queues them for the next turn.
-      for (const steer of turn.queued.values()) steer?.taken();
+      // its own went into this turn. A steer the daemon itself reported as
+      // still queued was left out of it, and is taken back rather than claimed.
+      // A turn that ended on an error may not have read any of them: those stay
+      // unseen, and the engine queues them for the next turn.
+      for (const [uuid, steer] of turn.queued) {
+        if (!steer) continue;
+        if (turn.held.has(uuid)) held.push([uuid, steer]);
+        else steer.taken();
+      }
     }
     turn.queued.clear();
-    for (const { resolve } of turn.cancels) resolve();
-    turn.handle.ended({ error: turn.error });
+    turn.held.clear();
+    const ended = () => {
+      for (const { resolve } of turn.cancels) resolve();
+      turn.handle.ended({ error: turn.error });
+    };
+    if (held.length === 0) {
+      ended();
+      return;
+    }
+    // The turn is not over for the engine until what it did not read is out of
+    // the worker's queue: left alone it would answer them as a turn of its own,
+    // whose output lands after the input was thought settled. The engine
+    // delivers each one again as the next turn once ended() names it unseen.
+    withdrawHeld(attached, held).then(ended, (error) => {
+      for (const { reject } of turn.cancels) reject(error);
+      // A cancellation in progress retires the process through its own chain.
+      if (!turn.cancelling && link === attached) host.fatal(error);
+    });
+  }
+
+  // Ask the worker to forget messages it reported as still queued. A refusal or
+  // timeout leaves it free to run them on its own, which the driver cannot
+  // observe, so it is handled like a failed withdrawal anywhere else: the
+  // process retires and the engine starts over.
+  function withdrawHeld(attached, held) {
+    return Promise.all(held.map(([uuid, steer]) =>
+      sessionRequest(attached, { subtype: 'cancel_async_message', message_uuid: uuid }, timeouts.controlTimeoutMs)
+        .then((response) => {
+          if (response.cancelled !== true) throw new Error(`Qoder could not withdraw queued input ${uuid}`);
+          steer.dropped(new Error('qoder ended its turn with the steer still queued'));
+        })));
   }
 
   // `msg_lifecycle_v1`: what the worker did with one message it was given.
   // `queued` only says it holds it; `started` is that the run has read it, and
-  // `cancelled` that it was taken out again.
+  // `cancelled` that it was taken out again. A steer that stays queued until
+  // the turn's result was not part of that run (settle decides).
   function messageLifecycle(attached, message) {
     const turn = attached.turn;
     const uuid = message.command_uuid;
     if (!turn || typeof uuid !== 'string' || !turn.queued.has(uuid)) return;
+    if (message.state === 'queued') {
+      if (turn.queued.get(uuid)) turn.held.add(uuid);
+      return;
+    }
     const steer = turn.queued.get(uuid);
     if (!steer) return;
     if (message.state === 'started') {
       turn.queued.delete(uuid);
+      turn.held.delete(uuid);
       steer.taken();
     } else if (message.state === 'cancelled') {
       turn.queued.delete(uuid);
+      turn.held.delete(uuid);
       steer.dropped(new Error('qoder took the steer out of its queue'));
     }
   }
@@ -536,6 +579,7 @@ export function createQoderDriver({ config, logger, host, timeouts, probe }) {
         usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 },
         cancels: [],
         queued: new Map(),
+        held: new Set(),
       };
       link.turn = turn;
       writeMessage(link, turn, body, null);

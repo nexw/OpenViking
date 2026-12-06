@@ -64,7 +64,10 @@ daemon handshake decides compatibility.
   measured on 1.1.104). The daemon says which message it took with a
   `command_lifecycle` frame — `queued`, then `started` when the run reads it, or
   `cancelled` when it is taken back — and the driver marks the steer taken at the
-  first `started` for that message's uuid.
+  first `started` for that message's uuid. A steer the daemon still reports as
+  queued when the result arrives was not part of that run: the driver withdraws
+  it (`cancel_async_message`) before ending the turn, and the engine delivers it
+  again as the next turn.
 - `stop` sends the session's `interrupt` control request and waits for both the
   turn's result and confirmation that unread messages were withdrawn. A result
   arriving before the interrupt response does not clear the queue. The process

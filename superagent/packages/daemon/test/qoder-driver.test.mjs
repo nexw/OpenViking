@@ -175,6 +175,7 @@ describe('qoder driver', () => {
     assert.equal(ended[0].error, null);
   });
 
+
   it('extracts the actual CLI proxy tunnel status without treating arbitrary numbers as status codes', async () => {
     for (const [detail, expected] of [
       ['Proxy refused to open a tunnel: 429 Rejected', { status: 429 }],
@@ -331,6 +332,46 @@ describe('qoder driver', () => {
 
     await context.feed({ type: 'result', subtype: 'success', is_error: false, session_id: 'sid-1' });
     assert.deepEqual(outcome, ['taken'], 'a steer is settled once');
+  });
+
+  it('withdraws a steer the worker still held when the turn answered, before it ends the turn', async () => {
+    const context = await opened();
+    const outcome = [];
+    let ended = 0;
+    context.driver.prompt('one', { acknowledged() {}, ended() { ended++; } });
+    const opening = context.written.filter((frame) => frame.type === 'user').at(-1);
+    context.driver.steer('late', { taken: () => outcome.push('taken'), dropped: (error) => outcome.push(`dropped: ${error.message}`) });
+    const steer = context.written.filter((frame) => frame.type === 'user').at(-1);
+    // The prompt's own notice is the run itself: it must not be withdrawn.
+    await context.feed({ type: 'command_lifecycle', command_uuid: opening.uuid, state: 'queued', session_id: 'sid-1' });
+    await context.feed({ type: 'command_lifecycle', command_uuid: steer.uuid, state: 'queued', session_id: 'sid-1' });
+    await context.feed({ type: 'result', subtype: 'success', is_error: false, session_id: 'sid-1' });
+    assert.deepEqual(outcome, [], 'a steer the daemon still queued is not claimed by the result');
+    assert.equal(ended, 0, 'the turn does not end before the worker lets go of it');
+    assert.equal(context.driver.canSteer(), false, 'no steer joins a turn that is letting go');
+    const withdrawal = context.sessionFrames('cancel_async_message').at(-1);
+    assert.equal(withdrawal.request.message_uuid, steer.uuid, 'only the held steer is withdrawn');
+    assert.equal(context.sessionFrames('cancel_async_message').length, 1);
+    await context.answerSession(withdrawal, { cancelled: true });
+    await settle();
+    assert.deepEqual(outcome, ['dropped: qoder ended its turn with the steer still queued']);
+    assert.equal(ended, 1);
+  });
+
+  it('fails closed when the worker will not let go of a steer the answered turn still held', async () => {
+    const context = await opened();
+    let ended = 0;
+    let dropped = 0;
+    context.driver.prompt('one', { acknowledged() {}, ended() { ended++; } });
+    context.driver.steer('late', { taken() {}, dropped() { dropped++; } });
+    const steer = context.written.filter((frame) => frame.type === 'user').at(-1);
+    await context.feed({ type: 'command_lifecycle', command_uuid: steer.uuid, state: 'queued', session_id: 'sid-1' });
+    await context.feed({ type: 'result', subtype: 'success', is_error: false, session_id: 'sid-1' });
+    await context.answerSession(context.sessionFrames('cancel_async_message').at(-1), { cancelled: false });
+    await settle();
+    assert.equal(dropped, 0);
+    assert.equal(ended, 0, 'the turn stays open for the engine to abandon');
+    assert.equal(context.seen.some(([name]) => name === 'fatal'), true);
   });
 
   it('takes back what the interrupted turn left unread', async () => {
