@@ -91,7 +91,8 @@ describe('conversation policy assemble', () => {
   it('delivers only through the Core tools and keeps the final text internal', () => {
     const text = assembleConversationPolicy({ connectors: ['lark', 'weixin'] });
     assert.match(text, /`send_message`/);
-    assert.match(text, /Default Lark IM replies and drafts to `text`/);
+    assert.match(text, /plain text in the shared `markdown` field/);
+    assert.match(text, /plain text in the `markdown` field of `reply_message`/);
     assert.match(text, /never through a CLI or any other path/);
     assert.match(text, /Your final answer text, your thinking, and anything outside tool calls are internal telemetry that nobody sees/);
     assert.match(text, /If nothing is needed, call no delivery tool for it\./);
@@ -698,8 +699,8 @@ describe('what a worker shares with the router', () => {
 
   it('says how a reply reads on each connector that has rules for it', () => {
     const lark = draftRules({}, 'lark').join('\n');
-    assert.match(lark, /Default Lark IM replies and drafts to `text`/);
-    assert.match(lark, /An answer to a document comment is plain text: no markdown, card, file, choices, or mentions/);
+    assert.match(lark, /Default drafts to plain text; do not add Lark styling tags or delivery-tool fields/);
+    assert.doesNotMatch(lark, /<b>|`text`|`markdown`|msg_type/);
     assert.match(lark, /full-width ＠/);
     assert.match(draftRules({}, 'weixin').join('\n'), /plain text, at most 4000 characters/);
     assert.match(draftRules({}, 'qq').join('\n'), /plain text up to 4000 characters/);
@@ -730,8 +731,6 @@ describe('Volc', () => {
       assert.doesNotMatch(text, /## Decisions and delivery|stay_silent|interim/);
     }
     assert.match(assembleVolcSelfHostedConversationPolicy(config), /--idempotency-key <stable-key>/);
-    assert.match(assembleVolcSelfHostedConversationPolicy(config), /--message-id <om_\.\.\.> --text/);
-    assert.match(assembleVolcSelfHostedConversationPolicy(config), /--chat-id <oc_\.\.\.> --text/);
     assert.match(assembleVolcConversationPolicy({}), /## Role\n\nYour soul [^\n]*\n\nRole boundary:/);
   });
 });
