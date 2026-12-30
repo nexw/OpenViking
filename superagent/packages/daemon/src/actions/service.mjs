@@ -706,9 +706,11 @@ export class ActionService {
     } catch (error) {
       throw blocked('invalid_input', `${error.message}. ${NO_ACTION}`);
     }
+    const kanban = Boolean(this.tasks?.get(caller.task)?.kanban_id);
     return {
       text: input.state === 'progress' ? 'Recorded. Keep working; finish with a final report.'
-        : 'Recorded. End your turn now: the agent relays your report.',
+        : kanban ? 'Recorded. End your turn now: the Core updates the board from your report.'
+          : 'Recorded. End your turn now: the agent relays your report.',
       data: { state: input.state },
     };
   }

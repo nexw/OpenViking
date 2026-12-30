@@ -89,7 +89,7 @@ async function write(client, uri, current, text, append = false) {
     for (const part of parts) {
       dir += `/${part}`;
       try { await client.json('/api/v1/fs/mkdir', { uri: dir }); } catch (mkdirError) {
-        if (mkdirError.ovCode !== 'ALREADY_EXISTS') throw mkdirError;
+        if (mkdirError.ovCode !== 'ALREADY_EXISTS' && mkdirError.httpStatus !== 409) throw mkdirError;
       }
     }
     await client.json('/api/v1/content/write', payload);

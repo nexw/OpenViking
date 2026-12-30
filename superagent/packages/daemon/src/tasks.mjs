@@ -1370,7 +1370,9 @@ export class TaskManager {
       this.db.prepare('DELETE FROM task_input_claims WHERE task_id = ?').run(task.id);
       // Only a successful turn is a checkpoint we can resume. After an
       // interrupted/failed turn, reconstruct from our ledger in a new session.
-      const session = result.error ? null : result.nativeSession ?? (['codex', 'agy'].includes(task.runtime) ? null : task.session_id);
+      // Private OV Kanban turns carry the full board file every step, so each
+      // step starts fresh without accumulating stale session context.
+      const session = task.kanban_id || result.error ? null : result.nativeSession ?? (['codex', 'agy'].includes(task.runtime) ? null : task.session_id);
       // The session this turn ran in, failed or not: a handover points to it.
       const ran = result.nativeSession ?? (['codex', 'traex', 'agy'].includes(task.runtime) ? task.native_session : task.session_id);
       this.db.prepare('UPDATE tasks SET native_session = ?, last_session = COALESCE(?, last_session) WHERE id = ?')
@@ -1811,7 +1813,7 @@ export class TaskManager {
     if (task.kanban_id) {
       // The private board owns continuation and notifications. Never relay
       // a goal as a chat report or retry an unverified step here.
-      this.kanban.finish(task, final);
+      this.kanban.finish(task, final, result.error ?? '');
       return;
     }
     if (failed && failure.exhausted && this.moveOff(task, 'exhausted', result.error)) return;
@@ -2404,16 +2406,16 @@ export class TaskManager {
     const scopeArgs = chatId ? [chatId] : [];
     const live = this.db.prepare(`SELECT t.*, r.opened_at_ms AS round_opened_at_ms FROM tasks t
       LEFT JOIN task_rounds r ON r.task_id = t.id AND r.round = t.round
-      WHERE t.status NOT IN ${ENDED_SQL}${scope} ORDER BY t.created_at_ms`).all(...scopeArgs);
+      WHERE t.kanban_id IS NULL AND t.status NOT IN ${ENDED_SQL}${scope} ORDER BY t.created_at_ms`).all(...scopeArgs);
     const ended = this.db.prepare(`SELECT t.*, r.opened_at_ms AS round_opened_at_ms FROM tasks t
       LEFT JOIN task_rounds r ON r.task_id = t.id AND r.round = t.round
-      WHERE t.status IN ${ENDED_SQL}${scope} ORDER BY t.ended_at_ms DESC LIMIT ?`).all(...scopeArgs, recent);
+      WHERE t.kanban_id IS NULL AND t.status IN ${ENDED_SQL}${scope} ORDER BY t.ended_at_ms DESC LIMIT ?`).all(...scopeArgs, recent);
     const reserved = [...this.running.values()].filter((slot) => slot.reserved).length;
     const { slots, reservedSlots } = this.limits();
     return {
       live: live.map((task) => this.facts(task)),
       ended: ended.map((task) => this.facts(task)),
-      total: Number(this.db.prepare(`SELECT COUNT(*) AS n FROM tasks${chatId ? ' WHERE origin_chat = ?' : ''}`).get(...scopeArgs).n),
+      total: Number(this.db.prepare(`SELECT COUNT(*) AS n FROM tasks WHERE kanban_id IS NULL${chatId ? ' AND origin_chat = ?' : ''}`).get(...scopeArgs).n),
       slots: { used: this.running.size - reserved, of: slots, reserved, reservedOf: reservedSlots },
       disk: this.disk,
       dormantDays: this.dormantDays(),

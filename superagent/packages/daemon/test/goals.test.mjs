@@ -126,9 +126,10 @@ test('owner starts a private OV Kanban goal, keeps its worker and closes only wi
   assert.ok(!tools.some((item) => item.name === 'openviking_write'));
   await assert.rejects(s.report({ state: 'done', draft: 'guess' }), /evidence/);
   await assert.rejects(s.report({ ...step(), goal: { complete: false, evidence: 'test' } }), /next/);
-  await s.finish(step(), { sessionId: 'my-session' });
+  await s.finish(step(), { nativeSession: 'my-session' });
   assert.equal(s.turns.length, 2);
   assert.equal(s.turns[1].task.workdir, s.turns[0].task.workdir);
+  assert.equal(s.turns[1].task.native_session, null);
   assert.match(s.turns[1].prompt, /12 passing tests[\s\S]*check the release/);
   assert.equal(s.notices.length, 0);
   await s.finish(done);
@@ -238,10 +239,12 @@ test('an interrupt after a report neither repeats work nor bypasses an approval'
   assert.equal((await s.command('/goal resume t1')).ok, false);
   await s.command('/goal answer t1 local only');
   await settle();
-  await s.report(done);
+  const doneReply = await s.report(done);
+  assert.match(doneReply.text, /Core updates the board/);
   await s.command('/goal pause t1');
   await s.finish(null);
   assert.equal(s.board.current('t1').status, 'done');
+  assert.equal(s.board.current('t1').log.at(-1).text, '#3 → done');
   assert.match(s.client.files.get(uri).content, /Ready for review/);
   assert.equal(s.turns.length, 3);
   const archive = [...s.client.files].find(([key]) => key.includes('/archive/'))[1].content;
@@ -502,4 +505,38 @@ test('folding keeps the latest ten log and progress lines with earlier records i
   assert.match(archive, /#1 passed case 1 · 12 passing tests/);
   assert.match(archive, /created/);
   assert.doesNotMatch(md, /#1 passed case 1 · 12 passing tests/);
+});
+
+test('goals stay out of chat-task overview, surface worker errors, accept uppercase IDs and map create conflicts', async (t) => {
+  const s = setup(t);
+  await s.add();
+  assert.equal(s.tasks.overview().live.length, 0);
+  assert.equal(s.tasks.overview().total, 0);
+  assert.equal(s.tasks.overview().slots.used, 1);
+  assert.equal((await s.command('/goal T1')).ok, true);
+  await s.finish(null, { error: 'codex quota exceeded for API_KEY=sk-secret1234567890' });
+  assert.equal(s.board.current('t1').status, 'blocked');
+  assert.match(s.board.current('t1').reason, /codex quota exceeded/);
+  assert.doesNotMatch(s.board.current('t1').reason, /sk-secret1234567890/);
+  assert.equal(s.tasks.overview().live.length, 0);
+  assert.equal((await s.command('/goal RESUME T1')).ok, true);
+  await settle();
+  assert.equal(s.turns.length, 2);
+  const json = s.client.json.bind(s.client);
+  s.client.json = async (route, body) => {
+    if (body?.mode === 'create') throw Object.assign(error(409), { ovCode: 'ALREADY_EXISTS' });
+    return json(route, body);
+  };
+  await s.add();
+  assert.equal(s.board.view(s.board.row('t2')).syncError, 'goal_conflict');
+  s.client.json = async (route, body) => {
+    if (route === '/api/v1/fs/mkdir') throw error(409);
+    if (body?.mode === 'create' && !s.client.retried) { s.client.retried = true; throw error(404); }
+    return json(route, body);
+  };
+  await s.command('/goal retry t2');
+  await settle();
+  assert.equal(s.board.view(s.board.row('t2')).syncError, null);
+  const bad = new GoalBoard({ tasks: s.tasks, client: s.client, instanceId: 'Bad_Id', resolveWorker: () => s.service.resolveWorker(), logger });
+  await assert.rejects(bad.create('check instance id'), { code: 'goal_identity', status: 409 });
 });

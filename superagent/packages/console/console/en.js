@@ -30,6 +30,8 @@ export default {
   "返回": "Back",
   "确认取消": "Confirm cancellation",
   "取消后将停止执行，保留历史，无法再恢复。": "Cancelling stops work permanently and keeps the history.",
+  "已取消长期目标，记录已保留。": "Goal cancelled and history kept.",
+  "配置管理台 API Key 后可在页面取消目标，或在私聊发送 /goal cancel {0}": "Configure a console API key to cancel this goal here, or send /goal cancel {0} in direct chat",
   "执行记录": "Work history",
   "产出文件和链接": "Files and links",
   "最终结果": "Final result",

@@ -38,7 +38,7 @@ test('owner chat → automatic steps → authenticated console answer → same O
   const env = { HOME: mock.dir, OV_SUPERAGENT_CONFIG: config };
   fs.writeFileSync(config, JSON.stringify({
     version: 1, env: {}, defaultInstance: 'alpha', agents: [{ id: 'alpha', port, displayName: 'Alpha', profile: 'cli_alpha',
-      connectors: ['lark'], channel: 'lark', model: 'mock', dataDir: mock.config.dataDir, workspace: mock.config.workspace, ovConfig: mock.config.openVikingConfigPath }],
+      scheduler: 'workers', connectors: ['lark'], channel: 'lark', model: 'mock', dataDir: mock.config.dataDir, workspace: mock.config.workspace, ovConfig: mock.config.openVikingConfigPath }],
   }));
   const apiKey = 'test-api-key';
   const web = await createConsoleServer({ host: '127.0.0.1', port: 0, env, apiKey });
@@ -76,10 +76,12 @@ test('owner chat → automatic steps → authenticated console answer → same O
   assert.equal(result.result, 'Goal verified');
   assert.equal(result.turns, 3);
   const worker = await api.task(goal.id);
+  assert.equal(worker.isGoal, true);
   assert.equal(worker.title, 'verify the import');
   assert.equal(worker.status, 'done');
   assert.equal(worker.finalReport.draft, result.result);
   assert.deepEqual(worker.reports.map((report) => report.state), ['done', 'needs_user', 'done']);
+  assert.deepEqual((await api.tasks()).tasks, []);
   assert.equal(mock.codexInput().filter(({ method }) => method === 'exec').length, 3);
   assert.equal(mock.codexInput().some(({ method }) => method === 'tool-error'), false);
   const file = ov.state.files.get(goal.uri.replace('viking://~', 'viking://user/alice'));
@@ -91,6 +93,10 @@ test('owner chat → automatic steps → authenticated console answer → same O
   const created = await api.changeGoal({ action: 'create', text: '从管理台发起，验证结果', limit: 1 });
   assert.equal(created.goal.id, 't2');
   await mock.waitFor(() => mock.daemon.goals.current('t2').status === 'paused', 20_000);
+  assert.deepEqual((await api.tasks()).tasks, []);
+  const status = await api.status();
+  assert.equal(status.tasks.waiting, 0);
+  assert.equal(status.tasks.waitingPreview, null);
   send('status', '/goal t2');
   await mock.waitForReply(/\/goal resume t2/, 10_000);
   send('cancel', '/goal cancel t2');

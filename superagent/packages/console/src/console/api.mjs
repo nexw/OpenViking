@@ -294,7 +294,10 @@ export function createConsoleApi({
     }
     const goalsId = GOALS.exec(url.pathname)?.[1];
     if (goalsId) {
-      if (archive) return { enabled: false, writable: false, goals: [] };
+      if (archive) {
+        if (method !== 'GET') throw new ApiError(403, 'api_key_required');
+        return { enabled: false, writable: false, goals: [] };
+      }
       const agent = instance(goalsId);
       if (method === 'GET') return { ...await callGoals(agent, fetchImpl), writable };
       if (!writable) throw new ApiError(403, 'api_key_required');

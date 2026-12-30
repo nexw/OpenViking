@@ -127,6 +127,7 @@ export class GoalBoard {
     const text = clean(objective);
     check(text && text === objective.trim().replaceAll('\r', ''), 'goal_sensitive');
     const until = turnBudget(limit);
+    check(typeof this.instanceId === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(this.instanceId), 'goal_identity', 409);
     const { runtime, problem } = await this.resolveWorker();
     check(!problem && runtime, 'worker_unavailable', 409);
     if (!this.client.namespace) {
@@ -203,12 +204,15 @@ export class GoalBoard {
     // step (especially a question) before revoking the next turn.
     const final = slot && !slot.interrupted && this.filedReport(task);
     const previous = final ? this.checkpoint(goal, task, final) : [];
+    const settled = Boolean(final && goal.status !== 'active');
     goal.turns = task.turns;
+    let entry = action;
     if (action === 'cancel' && goal.status !== 'done') {
       previous.push(goal.question, goal.reason);
       goal.reason = goal.question = '';
       goal.status = 'cancelled';
     } else if (goal.status === 'active') goal.status = 'paused';
+    else if (settled) entry = `#${task.turns} → ${goal.status}`;
     this.tasks.transaction(() => {
       if (slot) {
         if (final) this.db.prepare(`UPDATE task_inputs SET delivered_at_ms = ? WHERE id IN
@@ -216,7 +220,7 @@ export class GoalBoard {
         this.db.prepare('DELETE FROM task_input_claims WHERE task_id = ?').run(id);
         this.db.prepare('UPDATE tasks SET native_session = NULL, recovering = ? WHERE id = ?').run(final ? 0 : 1, id);
       }
-      this.save(goal, action, previous);
+      this.save(goal, entry, previous);
     });
     this.tasks.pending = this.tasks.pending.filter((item) => item !== id);
     if (reservation) {
@@ -241,7 +245,7 @@ export class GoalBoard {
 
   // Accept only a structured final report from this exact worker turn.
   // In particular the runtime's last words never finish a long-term goal.
-  checkpoint(goal, task, report) {
+  checkpoint(goal, task, report, error = '') {
     const replaced = [];
     goal.turns = task.turns;
     const step = report?.kanban_json ? JSON.parse(report.kanban_json) : null;
@@ -271,14 +275,16 @@ export class GoalBoard {
       goal.question = clean(report.question);
     } else {
       goal.status = 'blocked';
-      goal.reason = line(report?.summary) || '本轮没有提交可验证的结果，请核对工作后再恢复。';
+      const failure = line(error);
+      goal.reason = line(report?.summary)
+        || (failure ? `本轮执行失败：${failure.slice(0, 400)}` : '本轮没有提交可验证的结果，请核对工作后再恢复。');
     }
     return replaced;
   }
 
-  finish(task, report) {
+  finish(task, report, error = '') {
     const goal = this.current(task.id);
-    const replaced = this.checkpoint(goal, task, report);
+    const replaced = this.checkpoint(goal, task, report, error);
     this.tasks.transaction(() => this.save(goal, `#${task.turns} → ${goal.status}`, replaced, goal.status !== 'active'));
   }
 
@@ -306,6 +312,7 @@ export class GoalBoard {
   syncFailed(id, error) {
     if (this.stopped || !this.row(id)) return;
     const code = error.code === 'goal_conflict' || error.conflictType === 'timestamp_version_mismatch'
+      || error.ovCode === 'ALREADY_EXISTS'
       ? 'goal_conflict' : error.code === 'goal_identity' ? 'goal_identity' : 'goal_storage';
     this.db.prepare('UPDATE ov_goals SET sync_error = ? WHERE task_id = ?').run(code, id);
     if (this.tasks.get(id).status === 'queued') this.tasks.setStatus(id, 'waiting');
@@ -436,22 +443,22 @@ export function goalText(goal) {
 export async function executeGoalCommand({ arg }, { board, owner, event }) {
   if (!owner || event?.chatType !== 'p2p') return { ok: false, text: '只有已认证的 owner 可以在私聊中管理长期目标。' };
   if (!board) return { ok: false, text: '长期目标需要启用 workers 调度和 OpenViking 工具。' };
-  if (!arg || arg === 'list') {
+  if (!arg || arg.toLowerCase() === 'list') {
     const goals = board.list();
     const more = goals.length > 20 ? `其余 ${goals.length - 20} 个目标可在 Web Console 中查看。` : '';
     const list = goals.length ? goals.slice(0, 20).map(heading).join('\n') : '暂无长期目标。';
     return { ok: true, text: [list, more, HELP].filter(Boolean).join('\n\n') };
   }
-  if (arg === 'help') return { ok: true, text: HELP };
-  const show = /^(?:show\s+)?(t\d{1,6})$/.exec(arg);
+  if (arg.toLowerCase() === 'help') return { ok: true, text: HELP };
+  const show = /^(?:show\s+)?(t\d{1,6})$/i.exec(arg);
   if (show) {
-    const row = board.row(show[1]);
+    const row = board.row(show[1].toLowerCase());
     return row ? { ok: true, text: goalText(board.view(row)) } : { ok: false, text: '找不到这个长期目标。' };
   }
-  const add = /^(?:add|create)\s+([\s\S]+)$/.exec(arg);
-  const command = /^(pause|resume|answer|retry|cancel)\s+(t\d{1,6})(?:\s+([\s\S]+))?$/.exec(arg);
+  const add = /^(?:add|create)\s+([\s\S]+)$/i.exec(arg);
+  const command = /^(pause|resume|answer|retry|cancel)\s+(t\d{1,6})(?:\s+([\s\S]+))?$/i.exec(arg);
   if (!add && !command) return { ok: false, text: HELP };
-  const action = add ? { action: 'create' } : { action: command[1], id: command[2] };
+  const action = add ? { action: 'create' } : { action: command[1].toLowerCase(), id: command[2].toLowerCase() };
   const value = add ? add[1] : command[3];
   if (value) {
     const rounds = /^--rounds\s+(\d{1,2})(?:\s+([\s\S]+))?$/.exec(value);
@@ -467,6 +474,7 @@ export async function executeGoalCommand({ arg }, { board, owner, event }) {
     const messages = {
       goal_not_found: '找不到这个长期目标。', goal_state: '当前状态不支持此操作，请先查看目标详情。',
       goal_sensitive: '请去掉密钥、凭证或控制字符再提交。', worker_unavailable: '当前 Worker 不可用，请检查 /worker 设置。',
+      goal_identity: '实例标识或 OpenViking 身份配置无效，请检查实例配置。',
       goal_storage: '请先检查 OpenViking 连接和同步状态。', invalid_goal: `请检查参数，目标或答复最长 3000 字。\n${HELP}`,
     };
     return { ok: false, text: messages[error.code] ?? HELP };

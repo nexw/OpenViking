@@ -162,7 +162,7 @@ export function goalView({ api, initial, alive, time, openTask, errorText, onUna
       if (details.open) expanded.add(goal.id); else expanded.delete(goal.id);
     });
     const text = goal.result || goal.progress.at(-1);
-    return h('article', { class: 'goal-card', 'data-goal': goal.id, 'data-revision': goal.revision },
+    return h('article', { class: 'goal-card', 'data-goal': goal.id, 'data-revision': goal.revision, 'data-sync-error': goal.syncError ?? '' },
       h('div', { class: 'goal-meta' }, h('span', { class: 'mono' }, goal.id), h('span', { class: 'goal-label' }, label(goal)),
         h('time', { class: 'muted num', datetime: new Date(goal.updatedAt).toISOString() }, time(goal.updatedAt))),
       h('h3', {}, goal.title),
@@ -190,7 +190,7 @@ export function goalView({ api, initial, alive, time, openTask, errorText, onUna
       const node = editor.closest('[data-goal]');
       const goal = data.goals.find((item) => item.id === node.dataset.goal);
       if (!goal || !data.writable) continue;
-      if (!goal.syncError && node.dataset.revision === String(goal.revision)) editing.set(goal.id, node);
+      if ((node.dataset.syncError || '') === (goal.syncError ?? '') && node.dataset.revision === String(goal.revision)) editing.set(goal.id, node);
       else {
         const text = editor.querySelector('textarea')?.value;
         if (text?.trim()) drafts.set(goal.id, text);
