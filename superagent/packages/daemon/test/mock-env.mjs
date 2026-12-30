@@ -472,7 +472,9 @@ export async function startMockEnv({
     projectDir,
     dataDir: path.join(dir, 'data'),
     listenFile: path.join(dir, 'data', 'listen.json'),
-    databasePath: path.join(dir, 'data', 'state.sqlite3'),
+    // Match production so a Console attached to the mock daemon can
+    // read worker details and timelines through its read-only connection.
+    databasePath: path.join(dir, 'data', 'superagent.sqlite3'),
     lockPath: path.join(dir, 'data', 'daemon.lock'),
     // getConfig() derives the socket from the live dataDir; binding it would
     // unlink a running daemon's socket.

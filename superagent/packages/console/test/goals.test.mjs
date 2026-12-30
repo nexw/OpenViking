@@ -75,6 +75,11 @@ test('owner chat → automatic steps → authenticated console answer → same O
   assert.equal(result.status, 'done');
   assert.equal(result.result, 'Goal verified');
   assert.equal(result.turns, 3);
+  const worker = await api.task(goal.id);
+  assert.equal(worker.title, 'verify the import');
+  assert.equal(worker.status, 'done');
+  assert.equal(worker.finalReport.draft, result.result);
+  assert.deepEqual(worker.reports.map((report) => report.state), ['done', 'needs_user', 'done']);
   assert.equal(mock.codexInput().filter(({ method }) => method === 'exec').length, 3);
   assert.equal(mock.codexInput().some(({ method }) => method === 'tool-error'), false);
   const file = ov.state.files.get(goal.uri.replace('viking://~', 'viking://user/alice'));
