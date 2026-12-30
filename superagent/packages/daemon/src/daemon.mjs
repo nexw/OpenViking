@@ -538,6 +538,7 @@ export class PersonalAgentDaemon {
             notify: (ref, text) => this.actions.notifyOwnerOf(ref, text, 'ov-kanban'),
             logger: this.logger.child({ component: 'goals' }),
           });
+          this.actions.attachGoals(this.goals);
         }
         // The onboarding scan nobody started, half an hour on.
         this.onboarding.watch((seq) => this.actions.startOnboardingScanAfterWait(seq));
@@ -564,10 +565,13 @@ export class PersonalAgentDaemon {
         canListMessages: (event) => this.actions.supporting(event.threadId ? 'thread.messages' : 'chat.messages', 'queries')
           .includes(event.connectorInstance),
         inbox: this.inbox,
-        // Lines that may belong to a task, and the onboarding guide on the
-        // owner's direct lines while it is open.
-        taskHint: (event, options) => [this.tasks?.hintFor(event, options), this.onboarding.hint(event, options)]
-          .filter(Boolean).join('\n'),
+        // Lines that may belong to a task, active/waiting private goals on the
+        // owner's direct lines, and the onboarding guide while it is open.
+        taskHint: (event, options) => [
+          this.tasks?.hintFor(event, options),
+          this.goals?.hintFor(event, options),
+          this.onboarding.hint(event, options),
+        ].filter(Boolean).join('\n'),
         config: this.config,
         store: this.store,
         logger: this.logger,

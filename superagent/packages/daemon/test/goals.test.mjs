@@ -15,6 +15,7 @@ import { Store } from '../src/store.mjs';
 import { executeTasksCommand } from '../src/task-commands.mjs';
 import { TaskManager } from '../src/tasks.mjs';
 import { fakeConnectors } from './action-fixture.mjs';
+import { chatEvent } from './event-fixture.mjs';
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -68,7 +69,12 @@ function setup(t, { slots = 1 } = {}) {
       return { done: promise, stop: () => { turn.stopped = true; } };
     },
   };
-  const service = new ActionService({ config, store, connectors: fakeConnectors(), logger, ovClient: client });
+  let currentInput = null;
+  const owner = { id: 'ou_owner12345678', target: { user_id: 'ou_owner12345678' } };
+  const service = new ActionService({
+    config, store, connectors: fakeConnectors({ owners: { lark: owner } }), logger, ovClient: client,
+    hasTurnInput: (seq) => seq === currentInput,
+  });
   let tasks, board;
   const boot = () => {
     board?.stop();
@@ -78,6 +84,7 @@ function setup(t, { slots = 1 } = {}) {
     service.attachTasks(tasks, { runtime: () => 'codex', supports: () => true });
     board = new GoalBoard({ tasks, client, instanceId: 'primary', resolveWorker: () => service.resolveWorker(),
       notify: (ref, text) => notices.push({ ref, text }), logger });
+    service.attachGoals(board);
     tasks.restore();
     board.restore();
   };
@@ -102,7 +109,14 @@ function setup(t, { slots = 1 } = {}) {
     await settle();
     return goal;
   };
-  return { get board() { return board; }, get tasks() { return tasks; }, service, client, db, turns, notices, command, report, finish, boot, add };
+  const inbound = (fields = {}) => {
+    const ev = chatEvent({ chatType: 'p2p', chatId: 'oc_owner_p2p', senderId: owner.id, ...fields });
+    const row = store.ingest(ev).inbound;
+    currentInput = row.seq;
+    return { ...row, event_id: ev.eventId };
+  };
+  const routerGoal = (input) => service.call('goal', input, { authority: 'router' });
+  return { get board() { return board; }, get tasks() { return tasks; }, store, service, client, db, turns, notices, command, report, finish, boot, add, inbound, routerGoal, owner };
 }
 
 test('owner starts a private OV Kanban goal, keeps its worker and closes only with evidence', async (t) => {
@@ -539,4 +553,75 @@ test('goals stay out of chat-task overview, surface worker errors, accept upperc
   assert.equal(s.board.view(s.board.row('t2')).syncError, null);
   const bad = new GoalBoard({ tasks: s.tasks, client: s.client, instanceId: 'Bad_Id', resolveWorker: () => s.service.resolveWorker(), logger });
   await assert.rejects(bad.create('check instance id'), { code: 'goal_identity', status: 409 });
+});
+
+test('Router goal tool enforces owner p2p authority, deduplicates create, supports live edit, answer, pause and resume', async (t) => {
+  const s = setup(t);
+  assert.ok(s.service.tools().some((item) => item.name === 'goal'));
+  const groupRow = s.inbound({ chatType: 'group', chatId: 'oc_group1', eventId: 'ev-group-1', messageId: 'om-group-1', text: 'do a long task' });
+  await assert.rejects(s.routerGoal({ action: 'list', decision_id: groupRow.event_id }), { code: 'owner_required' });
+  await assert.rejects(s.routerGoal({ action: 'create', objective: 'group goal', decision_id: groupRow.event_id }), { code: 'owner_required' });
+  const otherRow = s.inbound({ chatType: 'p2p', chatId: 'oc_other_p2p', senderId: 'ou_other99999999', eventId: 'ev-other-1', messageId: 'om-other-1', text: 'do a long task' });
+  await assert.rejects(s.routerGoal({ action: 'create', objective: 'other goal', decision_id: otherRow.event_id }), { code: 'owner_required' });
+  const p2p1 = s.inbound({ eventId: 'ev-p2p-1', messageId: 'om-p2p-1', text: '请逐项修复 CSV 导入并跑回归验证' });
+  assert.deepEqual((await s.routerGoal({ action: 'list', decision_id: p2p1.event_id })).data.goals, []);
+  const created = await s.routerGoal({ action: 'create', objective: '逐项修复 CSV 导入并跑回归验证', rounds: 4, decision_id: p2p1.event_id });
+  assert.equal(created.data.goal.id, 't1');
+  assert.equal(created.data.goal.until, 4);
+  const dup = await s.routerGoal({ action: 'create', objective: '重复调用', decision_id: p2p1.event_id });
+  assert.equal(dup.data.duplicate, true);
+  assert.equal(dup.data.goal.id, 't1');
+  assert.equal(s.board.list().length, 1);
+  await settle();
+  assert.equal(s.turns.length, 1);
+  assert.ok(!s.service.tools({ authority: s.turns[0].authority }).some((item) => item.name === 'goal'));
+  await assert.rejects(s.service.call('goal', { action: 'list', decision_id: p2p1.event_id }, { authority: s.turns[0].authority }), { code: 'unknown_tool' });
+  const p2pEdit = s.inbound({ eventId: 'ev-p2p-edit', messageId: 'om-p2p-edit', text: '把轮数改成 6 轮，顺便检查编码问题' });
+  const edited = await s.routerGoal({
+    action: 'edit', goal_id: 't1', revision: created.data.goal.revision,
+    objective: '逐项修复 CSV 导入和编码问题，并跑回归验证', rounds: 6, decision_id: p2pEdit.event_id,
+  });
+  assert.equal(edited.data.goal.until, 7);
+  assert.equal(edited.data.goal.status, 'active');
+  assert.equal(s.tasks.get('t1').title, '逐项修复 CSV 导入和编码问题，并跑回归验证');
+  assert.equal(s.tasks.get('t1').status, 'running');
+  await s.finish({ state: 'needs_user', question: '先跑 staging 吗？' });
+  const hint = s.board.hintFor({ chatType: 'p2p' }, { owner: true });
+  assert.match(hint, /\[daemon goals\]/);
+  assert.match(hint, /t1 \[needs_user rev=\d+ 1\/7\]/);
+  assert.match(hint, /先跑 staging 吗？/);
+  assert.equal(s.board.hintFor({ chatType: 'group' }, { owner: true }), '');
+  assert.equal(s.board.hintFor({ chatType: 'p2p' }, { owner: false }), '');
+  const p2pAns = s.inbound({ eventId: 'ev-p2p-ans', messageId: 'om-p2p-ans', text: '只用 staging 跑' });
+  const latest = (await s.routerGoal({ action: 'get', goal_id: 't1', decision_id: p2pAns.event_id })).data.goal;
+  await assert.rejects(s.routerGoal({
+    action: 'answer', goal_id: 't1', revision: latest.revision - 1, text: 'stale', decision_id: p2pAns.event_id,
+  }), { code: 'goal_stale' });
+  const answered = await s.routerGoal({
+    action: 'answer', goal_id: 't1', revision: latest.revision, text: '只用 staging 跑', decision_id: p2pAns.event_id,
+  });
+  assert.equal(answered.data.goal.status, 'active');
+  await settle();
+  assert.equal(s.turns.length, 2);
+  assert.match(s.turns[1].prompt, /编码问题/);
+  assert.match(s.turns[1].prompt, /先跑 staging 吗？ → 只用 staging 跑/);
+  const p2pPause = s.inbound({ eventId: 'ev-p2p-pause', messageId: 'om-p2p-pause', text: '先暂停 t1' });
+  const paused = await s.routerGoal({ action: 'pause', goal_id: 't1', revision: answered.data.goal.revision, decision_id: p2pPause.event_id });
+  assert.equal(paused.data.goal.status, 'paused');
+  s.turns[1].finish({});
+  await settle();
+  const p2pResume = s.inbound({ eventId: 'ev-p2p-resume', messageId: 'om-p2p-resume', text: '继续 t1，最多再跑 3 轮' });
+  const resumed = await s.routerGoal({
+    action: 'resume', goal_id: 't1', revision: paused.data.goal.revision, text: '已确认环境', rounds: 3, decision_id: p2pResume.event_id,
+  });
+  assert.equal(resumed.data.goal.status, 'active');
+  assert.equal(resumed.data.goal.until, 5);
+  await settle();
+  assert.equal(s.turns.length, 3);
+  const p2pCancel = s.inbound({ eventId: 'ev-p2p-cancel', messageId: 'om-p2p-cancel', text: '取消 t1 吧' });
+  const cancelled = await s.routerGoal({ action: 'cancel', goal_id: 't1', revision: resumed.data.goal.revision, decision_id: p2pCancel.event_id });
+  assert.equal(cancelled.data.goal.status, 'cancelled');
+  await assert.rejects(s.routerGoal({
+    action: 'edit', goal_id: 't1', revision: cancelled.data.goal.revision, rounds: 2, decision_id: p2pCancel.event_id,
+  }), { code: 'goal_state' });
 });

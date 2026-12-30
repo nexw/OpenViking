@@ -34,6 +34,7 @@ import { getRuntimeDefinition, staticModelEntries } from '../runtime-catalog.mjs
 import { sanitizeMemberName } from '../roster.mjs';
 import { listedModel, workerModelProblem } from '../worker-profiles.mjs';
 import { updateListenFile } from '../listen-config.mjs';
+import { GoalError } from '../goals.mjs';
 
 const NO_ACTION = 'No action was taken.';
 // Replies to bot messages in one chat/thread with no person writing there,
@@ -68,6 +69,7 @@ const HANDLERS = {
   task_route: 'taskRoute',
   task_stop: 'taskStop',
   task: 'taskAction',
+  goal: 'goalAction',
   task_list: 'taskList',
   task_check: 'taskCheck',
   task_report: 'taskReport',
@@ -206,6 +208,7 @@ function changesState(tool, result, input = null) {
   if (tool?.name === 'task_create' || (tool?.name === 'task' && input?.action === 'create')) return Boolean(result?.data?.task_id);
   if (tool?.name === 'finish_timer_occurrence' || (tool?.name === 'timer' && input?.action === 'finish')) return result?.data?.completed === true;
   if (tool?.name === 'timer') return input?.action === 'create' || input?.action === 'cancel';
+  if (tool?.name === 'goal') return !['list', 'get'].includes(input?.action) && !result?.data?.duplicate;
   if (tool?.openviking) return Boolean(result?.data?.task_id || result?.data?.root_uri
     || result?.data?.stored || result?.data?.removed || result?.data?.downloaded);
   return Boolean(tool?.action) || STATE_TOOLS.has(tool?.name);
@@ -338,10 +341,15 @@ export class ActionService {
     // runtime exists; null under the legacy scheduler.
     this.inbox = null;
     this.tasks = null;
+    this.goals = null;
   }
 
   attachInbox(inbox) {
     this.inbox = inbox;
+  }
+
+  attachGoals(goals) {
+    this.goals = goals;
   }
 
   // The workers scheduler's tasks (tasks.mjs), and the workers' runtime, on
@@ -851,6 +859,7 @@ export class ActionService {
     // onboarding_scan only where onboarding has a reading (Onboarding.reads).
     if (tool.onboarding) return this.onboarding?.isOpen() === true && (tool.onboarding !== 'scan' || this.onboarding.reads());
     if (tool.inbox) return ['inbox', 'workers'].includes(this.config.scheduler);
+    if (tool.goals) return this.config.scheduler === 'workers' && Boolean(this.goals);
     if (tool.router) return this.config.scheduler === 'workers' && (!tool.taskProgress || Boolean(this.tasks?.progress));
     if (tool.worker) return false;
     return true;
@@ -2375,6 +2384,96 @@ export class ActionService {
     if (action === 'route') return this.taskRoute(rest, caller);
     if (action === 'stop') return this.taskStop(rest, caller);
     throw blocked('invalid_input', `unsupported action "${action}" for task`);
+  }
+
+  // Private long-term goals are restricted to direct-chat (p2p) messages from
+  // the authenticated owner. Never expose or mutate them from group chats,
+  // timers, bots, or workers.
+  ownerDirectGoalDecision(input, caller) {
+    const { row, check } = this.ownerOrTimerDecision(input, caller);
+    if (check) {
+      throw blocked('owner_required', `Long-term goals require a direct message from the owner, not a timer reminder. ${NO_ACTION}`);
+    }
+    const event = normalizeEvent(JSON.parse(row.event_json));
+    if (event.chatType !== 'p2p') {
+      throw blocked('owner_required', `Long-term goals are private and can only be viewed or managed in the owner's direct chat (p2p). ${NO_ACTION}`);
+    }
+    return { row, event };
+  }
+
+  async goalAction(input, caller) {
+    if (!this.goals) throw blocked('unsupported', `Long-term goals are not enabled on this instance. ${NO_ACTION}`);
+    const { row } = this.ownerDirectGoalDecision(input, caller);
+    const compact = (goal) => ({
+      id: goal.id, revision: goal.revision, status: goal.status, turns: goal.turns, until: goal.until, batch: goal.batch,
+      title: goal.title, objective: goal.objective, question: goal.question || null, reason: goal.reason || null,
+      next: goal.next || null, progress: goal.progress, result: goal.result || null,
+      uri: goal.uri, syncError: goal.syncError, pending: goal.pending,
+    });
+    const summary = (goal) => `${goal.id} [${goal.syncError ? `sync_error=${goal.syncError}` : goal.status} rev=${goal.revision} ${goal.turns}/${goal.until}] ${goal.title}`
+      + (goal.question ? ` | question: ${goal.question}` : '')
+      + (goal.reason ? ` | reason: ${goal.reason}` : '')
+      + (goal.next ? ` | next: ${goal.next}` : '');
+    const mapGoalError = (error) => {
+      if (!(error instanceof GoalError)) throw error;
+      const notes = {
+        goal_not_found: 'No long-term goal with that id. Call goal(action="list") to see current goals.',
+        goal_stale: 'Goal revision is stale: call goal(action="get") or goal(action="list") to inspect the latest state and revision before retrying.',
+        goal_state: 'This action is not valid in the goal\'s current state. Inspect the goal first.',
+        goal_sensitive: 'Remove credentials, tokens or control characters from the goal text before submitting.',
+        worker_unavailable: 'No worker runtime is available right now. Tell the owner to check /worker settings.',
+        goal_storage: 'OpenViking storage or sync is currently blocked. Tell the owner to check OpenViking connectivity or run /goal retry.',
+        goal_identity: 'OpenViking identity or instance ID configuration is invalid for goals. Tell the owner to check instance settings.',
+        invalid_goal: 'Invalid goal parameters (objective/text up to 3000 chars, rounds 1-50; edit requires objective or rounds).',
+      };
+      return blocked(error.code, `${notes[error.code] ?? error.code} ${NO_ACTION}`);
+    };
+    const { action } = input;
+    if (action === 'list') {
+      const goals = this.goals.list().slice(0, 20).map(compact);
+      return {
+        text: goals.length ? goals.map(summary).join('\n') : 'No long-term goals.',
+        data: { goals },
+      };
+    }
+    if (action === 'get') {
+      const goalRow = this.goals.row(input.goal_id);
+      if (!goalRow) throw mapGoalError(new GoalError('goal_not_found', 404));
+      const goal = compact(this.goals.view(goalRow));
+      return { text: `${summary(goal)}\nuri: ${goal.uri}`, data: { goal } };
+    }
+    caller.trace.invoked = true;
+    try {
+      if (action === 'create') {
+        const originEvent = `${row.connector_instance}:${row.event_id}`;
+        const existing = this.goals.findByOriginEvent(originEvent);
+        if (existing) {
+          const goal = compact(existing);
+          return {
+            text: `Already created ${summary(goal)} from this message. Confirm the goal to the owner in your reply.`,
+            data: { goal, duplicate: true },
+          };
+        }
+        const created = compact(await this.goals.create(input.objective, input.rounds, { originEvent }));
+        return {
+          text: `Created ${summary(created)}. Reply to the owner confirming the objective, turn budget (${created.until} turns) and that they can inspect or control it with /goal ${created.id} or the Console.`,
+          data: { goal: created },
+        };
+      }
+      const payload = {
+        action, id: input.goal_id, revision: input.revision,
+        ...(action === 'edit' && input.objective !== undefined ? { text: input.objective } : {}),
+        ...(['answer', 'resume'].includes(action) && input.text !== undefined ? { text: input.text } : {}),
+        ...(['edit', 'answer', 'resume'].includes(action) && input.rounds !== undefined ? { limit: input.rounds } : {}),
+      };
+      const updated = compact(await this.goals.apply(payload));
+      return {
+        text: `Updated ${summary(updated)}. Confirm this update to the owner in your reply.`,
+        data: { goal: updated },
+      };
+    } catch (error) {
+      throw mapGoalError(error);
+    }
   }
 
   async chatsAction(input, caller) {

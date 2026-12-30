@@ -424,6 +424,61 @@ export const TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   {
+    name: 'goal',
+    goals: true,
+    router: true,
+    title: 'Manage long-term goals',
+    description: 'Manage private OV Kanban long-term goals for the owner in their direct chat (p2p). Only use when the owner\'s direct request needs multi-step iterative execution with verified checkpoints across turns (even if they did not type /goal); use ordinary task creation for single-turn work. action="list": list goals with id, revision, status, turns/until, question and progress (requires decision_id). action="get": inspect one goal by goal_id (requires goal_id, decision_id). action="create": create and start a goal (requires objective, decision_id; optional rounds 1-50, default 5). action="edit": replace objective and/or rounds without changing status (requires goal_id, revision, decision_id; at least one of objective or rounds). action="answer": answer a needs_user goal and resume (requires goal_id, revision, text, decision_id; optional rounds). action="pause"|"cancel"|"retry": pause, permanently cancel, or retry OV sync (requires goal_id, revision, decision_id). action="resume": resume a paused or blocked goal (requires goal_id, revision, decision_id; optional text, rounds). Always pass the exact revision from list/get or [daemon goals]. Never expose private goals in groups.',
+    inputSchema: schema({
+      action: { type: 'string', enum: ['list', 'get', 'create', 'edit', 'answer', 'pause', 'resume', 'cancel', 'retry'] },
+      goal_id: { ...TASK_ID, description: 'get/edit/answer/pause/resume/cancel/retry: goal id such as t1.' },
+      revision: { type: 'integer', minimum: 1, description: 'edit/answer/pause/resume/cancel/retry: exact revision returned by list/get or [daemon goals].' },
+      objective: { type: 'string', minLength: 1, maxLength: 3000, description: 'create/edit: concrete objective and acceptance criteria in the owner\'s language (no credentials).' },
+      text: { type: 'string', minLength: 1, maxLength: 3000, description: 'answer (required) / resume (optional): the owner\'s answer or additional context.' },
+      rounds: { type: 'integer', minimum: 1, maximum: 50, description: 'create/edit/answer/resume: optional max verified steps for this batch (1-50, default 5).' },
+      ...OWNER_FIELDS,
+    }, ['action']),
+    actionRules: {
+      list: {
+        required: ['decision_id'],
+        allowed: ['action', 'decision_id', 'decision_instance', 'response_to_id'],
+      },
+      get: {
+        required: ['goal_id', 'decision_id'],
+        allowed: ['action', 'goal_id', 'decision_id', 'decision_instance', 'response_to_id'],
+      },
+      create: {
+        required: ['objective', 'decision_id'],
+        allowed: ['action', 'objective', 'rounds', 'decision_id', 'decision_instance', 'response_to_id'],
+      },
+      edit: {
+        required: ['goal_id', 'revision', 'decision_id'],
+        allowed: ['action', 'goal_id', 'revision', 'objective', 'rounds', 'decision_id', 'decision_instance', 'response_to_id'],
+      },
+      answer: {
+        required: ['goal_id', 'revision', 'text', 'decision_id'],
+        allowed: ['action', 'goal_id', 'revision', 'text', 'rounds', 'decision_id', 'decision_instance', 'response_to_id'],
+      },
+      pause: {
+        required: ['goal_id', 'revision', 'decision_id'],
+        allowed: ['action', 'goal_id', 'revision', 'decision_id', 'decision_instance', 'response_to_id'],
+      },
+      resume: {
+        required: ['goal_id', 'revision', 'decision_id'],
+        allowed: ['action', 'goal_id', 'revision', 'text', 'rounds', 'decision_id', 'decision_instance', 'response_to_id'],
+      },
+      cancel: {
+        required: ['goal_id', 'revision', 'decision_id'],
+        allowed: ['action', 'goal_id', 'revision', 'decision_id', 'decision_instance', 'response_to_id'],
+      },
+      retry: {
+        required: ['goal_id', 'revision', 'decision_id'],
+        allowed: ['action', 'goal_id', 'revision', 'decision_id', 'decision_instance', 'response_to_id'],
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  {
     name: 'task_list',
     workerShared: true,
     router: true,

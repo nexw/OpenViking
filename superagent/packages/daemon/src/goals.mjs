@@ -11,7 +11,7 @@ const TX = `
   CREATE TABLE IF NOT EXISTS ov_goals (
     task_id TEXT PRIMARY KEY, namespace TEXT NOT NULL, document TEXT NOT NULL,
     file_hash TEXT, archive_hash TEXT, sync_error TEXT, notify_pending INTEGER NOT NULL DEFAULT 0,
-    updated_at_ms INTEGER NOT NULL
+    updated_at_ms INTEGER NOT NULL, origin_event TEXT
   );
   CREATE TABLE IF NOT EXISTS ov_goal_writes (
     task_id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL,
@@ -63,6 +63,8 @@ export class GoalBoard {
   constructor({ tasks, client, instanceId, resolveWorker, notify, logger, now = Date.now }) {
     this.db = tasks.db;
     this.db.exec(TX);
+    const cols = new Set(this.db.prepare('PRAGMA table_info(ov_goals)').all().map(({ name }) => name));
+    if (!cols.has('origin_event')) this.db.exec('ALTER TABLE ov_goals ADD COLUMN origin_event TEXT');
     Object.assign(this, { tasks, client, instanceId, resolveWorker, notify, logger, now });
     tasks.kanban = this;
     this.running = new Map();
@@ -72,6 +74,29 @@ export class GoalBoard {
 
   row(id) {
     return this.db.prepare('SELECT * FROM ov_goals WHERE task_id = ?').get(id);
+  }
+
+  findByOriginEvent(originEvent) {
+    if (!originEvent) return null;
+    const row = this.db.prepare('SELECT * FROM ov_goals WHERE origin_event = ? ORDER BY rowid DESC LIMIT 1').get(originEvent);
+    return row ? this.view(row) : null;
+  }
+
+  // Concise owner-only p2p hint so the Router can connect natural-language
+  // answers, pauses, resumes or edits to the exact goal and revision.
+  hintFor(event, { owner = false } = {}) {
+    if (!owner || event?.chatType !== 'p2p') return '';
+    const open = this.list().filter((goal) => !TERMINAL.has(goal.status) || goal.syncError).slice(0, 5);
+    if (!open.length) return '';
+    const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+    const items = open.map((goal) => {
+      const state = goal.syncError ? `sync_error=${goal.syncError}` : goal.status;
+      const extra = goal.status === 'needs_user' && goal.question
+        ? ` question=${JSON.stringify(clip(line(goal.question), 140))}`
+        : goal.reason ? ` reason=${JSON.stringify(clip(line(goal.reason), 100))}` : '';
+      return `${goal.id} [${state} rev=${goal.revision} ${goal.turns}/${goal.until}] ${JSON.stringify(clip(goal.title, 80))}${extra}`;
+    });
+    return `[daemon goals] Private long-term goals (owner p2p only; never mention in groups; use goal tool with exact revision): ${items.join('; ')}`;
   }
 
   current(id) {
@@ -100,10 +125,10 @@ export class GoalBoard {
 
   // Called in the transaction that creates the scheduler task. It has no
   // synthetic chat message or reply route and cannot authorize a delivery.
-  bind(id, goal) {
+  bind(id, goal, originEvent = null) {
     goal.id = id;
-    this.db.prepare('INSERT INTO ov_goals(task_id, namespace, document, updated_at_ms) VALUES (?, ?, ?, ?)')
-      .run(id, this.client.namespace, '{}', this.now());
+    this.db.prepare('INSERT INTO ov_goals(task_id, namespace, document, updated_at_ms, origin_event) VALUES (?, ?, ?, ?, ?)')
+      .run(id, this.client.namespace, '{}', this.now(), originEvent);
     this.save(goal, 'created');
   }
 
@@ -118,11 +143,14 @@ export class GoalBoard {
       .run(JSON.stringify(goal), goal.updatedAt, Number(notify), goal.id);
     this.db.prepare('INSERT INTO ov_goal_writes(task_id, revision, body, archive) VALUES (?, ?, ?, ?)')
       .run(goal.id, goal.revision, taskMarkdown(goal), archive);
-    this.tasks.setStatus(goal.id, goal.status === 'done' ? 'done' : goal.status === 'cancelled' ? 'stopped' : 'waiting');
+    const running = goal.status === 'active' && this.tasks.running.has(goal.id) && !this.tasks.running.get(goal.id)?.checking;
+    if (!running) {
+      this.tasks.setStatus(goal.id, goal.status === 'done' ? 'done' : goal.status === 'cancelled' ? 'stopped' : 'waiting');
+    }
     this.wake(goal.id);
   }
 
-  async create(objective, limit) {
+  async create(objective, limit, { originEvent = null } = {}) {
     check(typeof objective === 'string' && objective.trim() && objective.length <= 3000);
     const text = clean(objective);
     check(text && text === objective.trim().replaceAll('\r', ''), 'goal_sensitive');
@@ -143,7 +171,7 @@ export class GoalBoard {
     kanbanPath(this.instanceId, name);
     const task = this.tasks.create({
       rows: [{ source: 'ov-kanban', connector_instance: 'ov-kanban', scope_key: name, event_id: name, seq: null }],
-      title: goal.title, requester: 'owner', reportToOwner: true, runtime, goal,
+      title: goal.title, requester: 'owner', reportToOwner: true, runtime, goal, goalOriginEvent: originEvent,
     });
     return this.view(this.row(task.id));
   }
@@ -152,7 +180,8 @@ export class GoalBoard {
     check(input && typeof input === 'object' && !Array.isArray(input));
     const { action, id, text, limit, revision } = input;
     const fields = {
-      create: ['text', 'limit'], pause: ['id', 'revision'], cancel: ['id', 'revision'],
+      create: ['text', 'limit'], edit: ['id', 'revision', 'text', 'limit'],
+      pause: ['id', 'revision'], cancel: ['id', 'revision'],
       resume: ['id', 'revision', 'text', 'limit'], answer: ['id', 'revision', 'text', 'limit'],
       retry: ['id', 'revision'],
     };
@@ -168,6 +197,33 @@ export class GoalBoard {
       this.wake(id);
     } else if (action === 'pause' || action === 'cancel') {
       this.interrupt(goal, action);
+    } else if (action === 'edit') {
+      check(!TERMINAL.has(goal.status), 'goal_state', 409);
+      check(!this.row(id).sync_error, 'goal_storage', 409);
+      check(text !== undefined || limit !== undefined);
+      const replaced = [];
+      let titleChanged = false;
+      if (text !== undefined) {
+        check(typeof text === 'string' && text.trim() && text.length <= 3000);
+        const nextObjective = clean(text);
+        check(nextObjective && nextObjective === text.trim().replaceAll('\r', ''), 'goal_sensitive');
+        if (nextObjective !== goal.objective) {
+          replaced.push(`- [ ] ${goal.objective.replaceAll('\n', '\n  ')}`);
+          goal.objective = nextObjective;
+          goal.title = Array.from(line(nextObjective)).slice(0, 100).join('');
+          titleChanged = true;
+        }
+      }
+      if (limit !== undefined) {
+        const nextBatch = turnBudget(limit);
+        const turns = this.tasks.get(id)?.turns ?? goal.turns;
+        goal.batch = nextBatch;
+        goal.until = turns + nextBatch;
+      }
+      this.tasks.transaction(() => {
+        if (titleChanged) this.db.prepare('UPDATE tasks SET title = ? WHERE id = ?').run(goal.title, id);
+        this.save(goal, 'edit', replaced);
+      });
     } else {
       check(action === 'answer' ? goal.status === 'needs_user' : ['paused', 'blocked'].includes(goal.status), 'goal_state', 409);
       check(text === undefined || (typeof text === 'string' && text.length <= 3000));

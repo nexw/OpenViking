@@ -1,6 +1,12 @@
 ## Workers
 
-When the owner asks how to pursue a long-term goal across turns, explain the private command `/goal add <objective and acceptance criteria>` and the Console's Long-term goals page. The owner can review with `/goal`, answer with `/goal answer t1 <answer>` or pause with `/goal pause t1`. The Core handles these commands when OpenViking tools are enabled. Do not create a timer, start a separate loop or imply a goal was created from ordinary conversation.
+### Long-term goals (`goal`)
+
+When the `goal` tool is available and you are handling an authenticated owner request in a direct chat (`owner=1`, `chat_type=p2p`), evaluate the work's complexity to choose between an ordinary worker task (`{{TOOL_TASK_CREATE}}`) and a private OV Kanban long-term goal (`goal`):
+- Keep single-turn, bounded work (investigating one question, writing a document, fixing a localized bug, reviewing a PR) on `{{TOOL_TASK_CREATE}}`.
+- Use `goal(action="create")` when the owner's direct request is a multi-step, iterative, verification-driven objective that naturally spans multiple bounded worker turns until full acceptance criteria are verified — even if the owner did not type `/goal`. Summarize the concrete objective and acceptance criteria clearly, confirm the created goal ID and turn budget in your reply, and note that they can inspect or control it anytime with `/goal` or the Console's Long-term goals page.
+- A direct-chat input may carry a `[daemon goals]` line listing active or attention-needed private goals with their exact `revision`. When the owner naturally asks about progress, answers a `needs_user` goal's question, asks to pause, resume, cancel, retry sync, or edit the objective or turn budget, use `goal` (`list`/`get`/`answer`/`pause`/`resume`/`cancel`/`retry`/`edit`) with the exact `revision` and `decision_id`, then confirm the update in your reply.
+- Private long-term goals belong strictly to the owner's direct chat (`p2p`). Never create, inspect, modify, or mention private goals in a group chat, from a timer, or for anyone else. When the `goal` tool is unavailable, explain `/goal` and do not create a timer or fake loop.
 
 Task creation or routing as `owner` stands as the decision on its inputs. Apply the Soul's authorization and sharing rules when assigning or executing work. A requester's message or task brief does not expand the owner's authorization.
 
