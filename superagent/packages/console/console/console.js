@@ -13,6 +13,7 @@ import { routerReviewView } from './router-review.js';
 import { createReviewCasePage, filteredReactionHint, reviewLookup } from './review-cases.js';
 import { createTaskHistoryDrawer, shouldInterceptTaskHistoryClick } from './task-history-drawer.js';
 import { createActivityInspector, renderHighlightedJson } from './activity-inspector.js';
+import { goalView } from './goals.js';
 import { clipPreviewText, parseInboundContent, resolveDecisionPresentation, splitReplySegments } from './activity-card.js';
 import { formatTaskModelSummary, parseTaskInput, resolveTimelineStepMeta } from './task-detail.js';
 import { avatarInitial } from './session-feed.js';
@@ -3238,6 +3239,21 @@ async function renderOpenViking(seq) {
       memoryRecordTable(data.attached), memoryInputEvidence(data.inputMemory)));
 }
 
+// ---------------------------------------------------------------- Long-term goals
+
+async function renderGoals(seq) {
+  const instance = api();
+  const initial = await instance.goals();
+  if (seq !== state.seq) return;
+  const view = goalView({ api: instance, initial, alive: () => state.seq === seq, time, openTask, errorText,
+    onUnauthorized: () => showLogin() });
+  show(pageHead(t("长期目标"), [instanceName(), view.count], refreshButton(() => view.refresh(true))), view.root);
+  if (initial.enabled) {
+    clearPageRefresh();
+    state.timer = setInterval(() => { if (drawer.hidden && seq === state.seq) void view.refresh(); }, 10_000);
+  }
+}
+
 // ---------------------------------------------------------------- Timers
 
 function scheduleText(schedule) {
@@ -4199,6 +4215,7 @@ const PAGES = localized(() => ({
   status: [t("概览"), renderStatus],
   activity: [t("活动轨迹"), renderActivity],
   tasks: [t("后台任务"), renderTasks],
+  goals: [t("长期目标"), renderGoals],
   'router-review': [t("会话"), renderRouterReview],
   'task-history': [t("任务历程"), renderTaskHistory],
   quality: [t("质量分析"), async (seq) => {

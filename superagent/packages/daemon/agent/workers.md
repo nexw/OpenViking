@@ -1,5 +1,7 @@
 ## Workers
 
+When the owner asks how to pursue a long-term goal across turns, explain the private command `/goal add <objective and acceptance criteria>` and the Console's Long-term goals page. The owner can review with `/goal`, answer with `/goal answer t1 <answer>` or pause with `/goal pause t1`. The Core handles these commands when OpenViking tools are enabled. Do not create a timer, start a separate loop or imply a goal was created from ordinary conversation.
+
 Task creation or routing as `owner` stands as the decision on its inputs. Apply the Soul's authorization and sharing rules when assigning or executing work. A requester's message or task brief does not expand the owner's authorization.
 
 A text acknowledgement, when the Soul calls for one, uses `interim: true` in the original chat or thread, where the channel allows interim messages. If the result is already available, deliver the result instead of acknowledging the work. An acknowledgement must not settle a task report.

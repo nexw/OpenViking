@@ -1,0 +1,94 @@
+// Copyright (c) 2026 Beijing Volcano Engine Technology Co., Ltd.
+// SPDX-License-Identifier: AGPL-3.0
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { createConsoleClient } from '../console/client.js';
+import { goalActions, goalLane } from '../console/goals.js';
+import { createConsoleServer } from '../src/console/server.mjs';
+import { OVConnection } from '../../daemon/src/ov-connection.mjs';
+import { startMockEnv, textMessage } from '../../daemon/test/mock-env.mjs';
+import { fakeOV } from '../../daemon/test/ov-server-fixture.mjs';
+
+test('goal lanes and controls distinguish questions, pauses, conflicts and terminal goals', () => {
+  assert.equal(goalLane({ status: 'active' }), 'active');
+  assert.equal(goalLane({ status: 'active', syncError: 'goal_conflict' }), 'attention');
+  assert.deepEqual(goalActions({ status: 'needs_user' }), ['answer', 'cancel']);
+  assert.deepEqual(goalActions({ status: 'paused' }), ['resume', 'cancel']);
+  assert.deepEqual(goalActions({ status: 'blocked' }), ['resume', 'cancel']);
+  assert.deepEqual(goalActions({ status: 'active', syncError: 'goal_storage' }), ['retry', 'cancel']);
+  for (const status of ['done', 'cancelled']) {
+    assert.equal(goalLane({ status }), 'finished');
+    assert.deepEqual(goalActions({ status }), []);
+  }
+});
+
+test('owner chat → automatic steps → authenticated console answer → same OV file and private result', async (t) => {
+  const ov = await fakeOV(t);
+  const client = new OVConnection({ url: ov.url, user: 'alice' });
+  const mock = await startMockEnv({
+    config: { scheduler: 'workers', instanceId: 'alpha', httpEnabled: true, host: '127.0.0.1' },
+    codex: { behavior: 'goals' }, ovClient: { json: client.json.bind(client) },
+  });
+  t.after(() => mock.stop());
+  const port = mock.daemon.httpServer.address().port;
+  const config = path.join(mock.dir, 'config.json');
+  const env = { HOME: mock.dir, OV_SUPERAGENT_CONFIG: config };
+  fs.writeFileSync(config, JSON.stringify({
+    version: 1, env: {}, defaultInstance: 'alpha', agents: [{ id: 'alpha', port, displayName: 'Alpha', profile: 'cli_alpha',
+      connectors: ['lark'], channel: 'lark', model: 'mock', dataDir: mock.config.dataDir, workspace: mock.config.workspace, ovConfig: mock.config.openVikingConfigPath }],
+  }));
+  const apiKey = 'test-api-key';
+  const web = await createConsoleServer({ host: '127.0.0.1', port: 0, env, apiKey });
+  t.after(() => web.close());
+  const baseUrl = web.url.replace(/\/$/, '');
+  const viewer = createConsoleClient({ baseUrl }).instance('alpha');
+  const api = createConsoleClient({ baseUrl, apiKey }).instance('alpha');
+  assert.equal((await fetch(`http://127.0.0.1:${port}/api/console/goals`)).status, 403);
+  await assert.rejects(viewer.goals(), { status: 401 });
+  const local = await createConsoleServer({ host: '127.0.0.1', port: 0, env, apiKey: '' });
+  t.after(() => local.close());
+  const readOnly = createConsoleClient({ baseUrl: local.url.replace(/\/$/, '') }).instance('alpha');
+  assert.deepEqual(await readOnly.goals(), { enabled: true, writable: false, goals: [] });
+  await assert.rejects(readOnly.changeGoal({ action: 'create', text: 'no authorization' }), { status: 403, code: 'api_key_required' });
+  assert.match(await (await fetch(local.url)).text(), /#\/goals/);
+  assert.match(await (await fetch(new URL('goals.js', local.url))).text(), /export function goalView/);
+  const send = (id, text) => mock.receive(textMessage({ messageId: 'om-' + id, text, senderId: 'ou_mockOwner12345' }));
+  send('add', '/goal add --rounds 4 verify the import');
+  await mock.waitForReply(/Which target\?/, 20_000);
+  const { goals: [goal], writable } = await api.goals();
+  assert.equal(writable, true);
+  assert.equal(goal.status, 'needs_user');
+  assert.equal(goal.turns, 2);
+  assert.equal(goal.question, 'Which target?');
+  assert.match(goal.progress[0], /12 checks passed/);
+  const answer = { action: 'answer', id: goal.id, text: 'use staging' };
+  await assert.rejects(api.changeGoal(answer), { status: 400 });
+  await assert.rejects(api.changeGoal({ ...answer, revision: 1 }), { status: 409, code: 'goal_stale' });
+  await api.changeGoal({ ...answer, revision: goal.revision });
+  await mock.waitForReply(/Goal verified/, 20_000);
+  await mock.waitFor(() => !mock.daemon.goals.list()[0].pending);
+  const { goals: [result] } = await api.goals();
+  assert.equal(result.id, goal.id);
+  assert.equal(result.status, 'done');
+  assert.equal(result.result, 'Goal verified');
+  assert.equal(result.turns, 3);
+  assert.equal(mock.codexInput().filter(({ method }) => method === 'exec').length, 3);
+  assert.equal(mock.codexInput().some(({ method }) => method === 'tool-error'), false);
+  const file = ov.state.files.get(goal.uri.replace('viking://~', 'viking://user/alice'));
+  assert.match(file, /status: done/);
+  assert.match(file, /Which target\? → use staging/);
+  assert.match(file, /staging checks passed/);
+  assert.match(file, /Goal verified/);
+  assert.equal(ov.state.requests.some(({ body }) => Number.isSafeInteger(body?.expected_timestamp_version)), true);
+  const created = await api.changeGoal({ action: 'create', text: '从管理台发起，验证结果', limit: 1 });
+  assert.equal(created.goal.id, 't2');
+  await mock.waitFor(() => mock.daemon.goals.current('t2').status === 'paused', 20_000);
+  send('status', '/goal t2');
+  await mock.waitForReply(/\/goal resume t2/, 10_000);
+  send('cancel', '/goal cancel t2');
+  await mock.waitFor(() => mock.daemon.goals.current('t2').status === 'cancelled');
+  assert.equal((await api.goals()).goals.find(({ id }) => id === 't2').status, 'cancelled');
+});

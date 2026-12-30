@@ -11,6 +11,7 @@ import { AgentRuntime } from './agent-runtime.mjs';
 import { Harness } from './harness.mjs';
 import { MessageInbox } from './inbox.mjs';
 import { TaskManager } from './tasks.mjs';
+import { GoalBoard, executeGoalCommand } from './goals.mjs';
 import { WorkerExecutor, codexSessionFile } from './worker-executor.mjs';
 import { AgentInformation } from './agent-information.mjs';
 import { CodexUsage } from './codex-usage.mjs';
@@ -100,6 +101,7 @@ export class PersonalAgentDaemon {
     this.actionApi = null;
     this.meeting = null;
     this.timers = null;
+    this.goals = null;
     this.timerConnector = null;
     this.liveness = null;
     this.roster = null;
@@ -529,6 +531,14 @@ export class PersonalAgentDaemon {
           models: (id) => workerModels(id, this.config),
           taskChoice: () => this.workerSettings.taskChoice(),
         });
+        if (!this.config.ovCommitOnly) {
+          this.goals = new GoalBoard({
+            tasks: this.tasks, client: ovClient, instanceId: this.config.instanceId,
+            resolveWorker: () => this.actions.resolveWorker(),
+            notify: (ref, text) => this.actions.notifyOwnerOf(ref, text, 'ov-kanban'),
+            logger: this.logger.child({ component: 'goals' }),
+          });
+        }
         // The onboarding scan nobody started, half an hour on.
         this.onboarding.watch((seq) => this.actions.startOnboardingScanAfterWait(seq));
       }
@@ -682,6 +692,7 @@ export class PersonalAgentDaemon {
             }),
             logger: this.logger,
             tasks: this.tasks,
+            goals: this.goals,
           });
         } catch (error) {
           this.logger.warn('console_router_control_unavailable', { error: safeError(error) });
@@ -716,6 +727,7 @@ export class PersonalAgentDaemon {
       }, 'subscriber-started');
 
       this.ready = true;
+      this.goals?.restore();
       if (this.connectors.connectors.has('lark')) {
         this.larkMessageEdits = new LarkMessageEdits({
           store: this.store, tasks: this.tasks, connectors: this.connectors, logger: this.logger,
@@ -793,7 +805,9 @@ export class PersonalAgentDaemon {
       threadId: event.threadId,
       messageId: event.messageId,
       actor: event.senderId,
-      text: `slash command ${String(event.content).trim()}`,
+      // The goal board holds private objectives and answers. Avoid copying
+      // their arguments (even rejected ones) into the shared router journal.
+      text: command.name === 'goal' ? 'slash command /goal' : `slash command ${String(event.content).trim()}`,
       dedupeKey: `command:${event.messageId}`,
     });
     // A press of a /tasks card's refresh button is answered off this queue.
@@ -834,6 +848,7 @@ export class PersonalAgentDaemon {
             availability: this.runtimesAvailableHere(), defaults: this.workerDefaults?.() ?? null });
         },
         skills: () => this.executeSkillsCommand(event),
+        goal: (parsed) => executeGoalCommand(parsed, { board: this.goals, owner, event }),
         statusExtra: () => [workerStatusLine(this.workerSettings ?? null), taskStatusLine(this.tasks), listenStatusText(listen)].filter(Boolean).join('\n'),
         // The status card is shared by groups and direct chats; settings stay private.
         runtimeCard: publicView ? null : async (snapshot) => settingsCard({ snapshot: await settingsModels(snapshot, [snapshot.runtime], this.config),
@@ -1239,6 +1254,7 @@ export class PersonalAgentDaemon {
       if (this.profileCheckTimer) clearInterval(this.profileCheckTimer);
       this.profileCheckTimer = null;
       this.larkMessageEdits?.stop();
+      this.goals?.stop();
       this.timerConnector?.stop();
       this.ovContext?.stop();
       this.maintenanceTimer = null;

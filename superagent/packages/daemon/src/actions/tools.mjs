@@ -484,6 +484,13 @@ export const TOOLS = [
       artifacts: { type: 'array', maxItems: 20, items: { type: 'string', minLength: 1, maxLength: 300 },
         description: 'What you created or changed: pull request or issue URLs, branch names, file paths, document links. Include absolute paths to complete external-output handoff and payload files for the Router.' },
     }, ['state']),
+    goalInput: {
+      goal: schema({
+        complete: { type: 'boolean', description: 'True only after verifying the whole goal.' },
+        evidence: { type: 'string', minLength: 1, maxLength: 1000, description: 'Concrete check and observed result for this step.' },
+        next: { type: 'string', minLength: 1, maxLength: 1000, description: 'One actionable next step, required unless complete.' },
+      }, ['complete', 'evidence']),
+    },
     progressInput: {
       public_progress: { type: 'string', maxLength: 600,
         description: 'Only with state=progress, and only when your brief asks for interim results: a verified result the requester would want before your final report, in one or two plain sentences for the chat where the request was made. The agent decides whether and how to tell them.' },
@@ -1066,7 +1073,7 @@ function rewriteCompactSchemaText(text) {
 }
 
 export function toolDefinition(tool, {
-  larkMessageAccess = 'owner', workers = false, taskProgress = false,
+  larkMessageAccess = 'owner', workers = false, taskProgress = false, kanban = false,
   workerChoice = null, workerProfiles = [], supportedActions = null, compact = false,
 } = {}) {
   const botOnly = larkMessageAccess === 'bot';
@@ -1084,6 +1091,7 @@ export function toolDefinition(tool, {
     } } : {}),
     ...(workers ? tool.workersInput : {}),
     ...(progress ? tool.progressInput : {}),
+    ...(kanban ? tool.goalInput : {}),
     ...(choice ? tool.workerChoiceInput : {}),
     ...(botOnly && tool.identityInput ? {
       as: tool.actionRules
@@ -1104,6 +1112,7 @@ export function toolDefinition(tool, {
     : (botOnly && tool.botOnlyDescription) || tool.description;
   let description = tool.workerChoiceInput ? `${base} ${choice ? workerChoice : WORKER_CHOICE_OFF}` : base;
   if (progress) description += ` ${tool.progressDescription}`;
+  if (kanban && tool.goalInput) description += ' For OV Kanban, done ends one verified step. Include summary and goal with evidence, complete and next (omit next only for final completion, with draft).';
   if (profiles) {
     description += [
       ' For requests from the owner only, independently select the best matching worker_profile by purpose and difficulty, even when no runtime is named.',

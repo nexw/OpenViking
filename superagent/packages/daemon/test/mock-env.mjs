@@ -243,7 +243,12 @@ function fakeCodexSource(dir, { behavior, failBlob, workerProfile }) {
         ? callTool(endpoint, 'task_report', { state: 'progress', summary: 'halfway', public_progress: 'the first half checks out' })
           .then(sent, logError)
         : Promise.resolve();
-      interim.then(() => callTool(endpoint, 'task_report', { state: 'done', summary: 'checked', draft: 'worker result for: ' + request }))
+      const report = prompt.startsWith('[OV Kanban ') && BEHAVIOR === 'goals'
+        ? prompt.includes('step 1/') ? { state: 'done', summary: 'tested locally', goal: { complete: false, evidence: '12 checks passed', next: 'choose the target' } }
+          : prompt.includes('step 2/') ? { state: 'needs_user', question: 'Which target?' }
+            : { state: 'done', summary: 'checked the target', draft: 'Goal verified', goal: { complete: true, evidence: 'staging checks passed' } }
+        : { state: 'done', summary: 'checked', draft: 'worker result for: ' + request };
+      interim.then(() => callTool(endpoint, 'task_report', report))
         .catch(logError)
         .finally(() => {
           emit({ type: 'thread.started', thread_id: 'th-worker' });

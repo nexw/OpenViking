@@ -26,7 +26,7 @@ import {
 // Default vocabulary for callers; command validation uses current model metadata.
 export const EFFORT_LEVELS = getRuntimeDefinition(DEFAULT_RUNTIME_ID).efforts;
 
-const COMMANDS = ['new', 'help', 'status', 'skills', 'runtime', 'model', 'effort', 'primary', 'tasks', 'task', 'worker'];
+const COMMANDS = ['new', 'help', 'status', 'skills', 'runtime', 'model', 'effort', 'primary', 'tasks', 'task', 'worker', 'goal'];
 
 // Group commands are queries; task-commands.mjs scopes their tasks to the chat.
 const PUBLIC_COMMANDS = new Set(['help', 'status', 'tasks', 'task']);
@@ -156,6 +156,7 @@ function helpContent(snapshot, publicView) {
         ['/skills', '查看已安装的 OpenViking Skills'],
         ['/worker', '打开 Worker 设置卡片；/worker slots <n> [reserved <m>] 设置全范围槽位'],
         ['/tasks [编号 | stop 编号]', '查看或停止后台任务'],
+        ['/goal', '管理长期目标，/goal add <目标和验收条件> 创建并分轮推进'],
         ['/task <编号>', '查看后台任务详情'],
       ]],
       ['配置', [
@@ -394,7 +395,7 @@ export function skillsCommandReply({ skills = [], recallEnabled = false, error =
   };
 }
 
-export async function executeCommand(command, runtime, { primary, tasks, worker, skills, statusExtra = () => '', runtimeCard = null, statusCard = null, publicView = false, availability = null, expectedRevision } = {}) {
+export async function executeCommand(command, runtime, { primary, tasks, worker, skills, goal, statusExtra = () => '', runtimeCard = null, statusCard = null, publicView = false, availability = null, expectedRevision } = {}) {
   // A group line reached the command layer only because it @mentioned the bot;
   // anything that is not one of the read-only views is answered here, before a
   // runtime call or a handler could change anything.
@@ -412,6 +413,9 @@ export async function executeCommand(command, runtime, { primary, tasks, worker,
   }
   if (command.name === 'tasks' || command.name === 'task') {
     return tasks ? tasks(command) : { ok: false, text: `当前环境不支持 /${command.name}。` };
+  }
+  if (command.name === 'goal') {
+    return goal ? goal(command) : { ok: false, text: '当前环境不支持 /goal。' };
   }
   if (command.name === 'worker') {
     return worker ? worker(command) : { ok: false, text: '当前环境不支持 /worker。' };

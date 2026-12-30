@@ -584,7 +584,8 @@ export class ActionService {
         throw blocked('task_exists', `Not created: event=${row.event_id} is already part of ${holder}, which is still working on it. Leave it there, or ${routeHint} other lines to it. ${NO_ACTION}`);
       }
     }
-    if (input.follows && !tasks.get(input.follows)) {
+    const parent = input.follows ? tasks.get(input.follows) : null;
+    if (input.follows && (!parent || parent.kanban_id)) {
       throw blocked('unknown_task', `No task ${input.follows} to follow. ${NO_ACTION} Use a task ID from task_list or omit follows for independent work.`);
     }
     const requester = senderLabel(this.store.inboundBySeq(rows[0].seq));
@@ -639,6 +640,7 @@ export class ActionService {
   }
 
   async taskStop(input) {
+    if (this.tasks?.get(input.task_id)?.kanban_id) throw blocked('owner_required', 'Manage this private goal with /goal or the console.');
     let task;
     try { task = this.requireTasks().stop(input.task_id, input.reason ?? ''); } catch (error) {
       if (error.code) throw error;
@@ -699,6 +701,7 @@ export class ActionService {
       this.requireTasks().report(caller.task, {
         state: input.state, summary: input.summary ?? '', draft: input.draft ?? '', question: input.question ?? '', artifacts: input.artifacts ?? [],
         publicProgress: input.public_progress ?? '',
+        goal: input.goal ?? null,
       });
     } catch (error) {
       throw blocked('invalid_input', `${error.message}. ${NO_ACTION}`);
@@ -857,8 +860,9 @@ export class ActionService {
   // its own (api.mjs, toolCallTimeoutMs). A tool may declare its own instead.
   tools({ authority = null } = {}) {
     const budget = toolCallTimeoutMs(this.config.sendTimeoutMs);
-    const publish = (tool) => ({ ...publicTool(this.definition(tool)), timeoutMs: tool.timeoutMs ?? budget });
-    if (this.workerTask(authority)) {
+    const task = this.workerTask(authority);
+    const publish = (tool) => ({ ...publicTool(this.definition(tool, { task })), timeoutMs: tool.timeoutMs ?? budget });
+    if (task) {
       return TOOLS.filter((tool) => this.workerMay(tool)).map(publish);
     }
     return TOOLS.filter((tool) => this.offered(tool)).map(publish);
@@ -890,7 +894,7 @@ export class ActionService {
   // A tool as offered here. `accepting`: the schema a call is checked
   // against, which takes any profile configured here, so that a call naming
   // one the router was offered earlier reaches task_create.
-  definition(tool, { accepting = false } = {}) {
+  definition(tool, { accepting = false, task = null } = {}) {
     let workerProfiles = [];
     if (tool.workerChoiceInput) workerProfiles = accepting ? this.configuredProfiles() : this.workerProfiles();
     const supportedActions = tool.actionQueries
@@ -898,9 +902,11 @@ export class ActionService {
         .filter(([, query]) => this.supporting(query, 'queries').length > 0)
         .map(([action]) => action)
       : null;
+    const kanban = Boolean(task && tool.goalInput && this.tasks?.get?.(task)?.kanban_id);
     return toolDefinition(tool, {
       larkMessageAccess: larkMessageReads(this.config), workers: this.config.scheduler === 'workers' && Boolean(this.tasks),
-      taskProgress: Boolean(this.tasks?.progress),
+      taskProgress: Boolean(this.tasks?.progress) && !kanban,
+      kanban,
       workerProfiles,
       workerChoice: tool.workerChoiceInput ? this.workerChoiceNote() : null,
       supportedActions,
@@ -956,7 +962,7 @@ export class ActionService {
       }
       let effectiveInput = input;
       try {
-        const schemaDef = this.definition(tool, { accepting: true }).inputSchema;
+        const schemaDef = this.definition(tool, { accepting: true, task: caller.task }).inputSchema;
         if (tool.actionRules) {
           if (!effectiveInput || typeof effectiveInput !== 'object' || Array.isArray(effectiveInput)) {
             throw new Error('input must be an object');

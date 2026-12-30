@@ -539,6 +539,11 @@ export function executeTasksCommand(command, { event, connectors, tasks, now = D
     if (!tasks.isLive(task)) {
       return { ok: false, text: `${taskId} 已结束（${STATUS[task.status] ?? task.status}），无需停止。` };
     }
+    if (task.kanban_id) {
+      if (!tasks.kanban) return { ok: false, text: '长期目标需要启用 workers 调度和 OpenViking 工具。' };
+      const stopped = tasks.stop(taskId);
+      return { ok: true, text: stopped.status === 'done' ? `长期目标 ${taskId} 已完成。` : `已取消长期目标 ${taskId}，记录已保留。` };
+    }
     const reason = rest.slice(1).join(' ');
     tasks.stop(taskId, `owner /tasks stop${reason ? `: ${reason}` : ''}`);
     return { ok: true, text: `已停止 ${taskId}「${oneLine(task.title, 40)}」。请求人不会自动收到通知；它的 worker 还没读到的追加已交回 router 处理。`,
