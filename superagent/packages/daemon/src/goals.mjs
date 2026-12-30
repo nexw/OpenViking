@@ -96,7 +96,7 @@ export class GoalBoard {
         : goal.reason ? ` reason=${JSON.stringify(clip(line(goal.reason), 100))}` : '';
       return `${goal.id} [${state} rev=${goal.revision} ${goal.turns}/${goal.until}] ${JSON.stringify(clip(goal.title, 80))}${extra}`;
     });
-    return `[daemon goals] Private long-term goals (owner p2p only; never mention in groups; use goal tool with exact revision): ${items.join('; ')}`;
+    return `[daemon goals] Private goals (owner p2p only; never mention in groups; use goal tool with exact revision): ${items.join('; ')}`;
   }
 
   current(id) {
@@ -300,7 +300,7 @@ export class GoalBoard {
   }
 
   // Accept only a structured final report from this exact worker turn.
-  // In particular the runtime's last words never finish a long-term goal.
+  // In particular the runtime's last words never finish a goal.
   checkpoint(goal, task, report, error = '') {
     const replaced = [];
     goal.turns = task.turns;
@@ -345,7 +345,7 @@ export class GoalBoard {
   }
 
   notice(goal, sync = false) {
-    const message = sync ? `长期目标 ${goal.id} 看板同步受阻，已停止自动推进。请用 /goal ${goal.id} 查看。`
+    const message = sync ? `目标 ${goal.id} 看板同步受阻，已停止自动推进。请用 /goal ${goal.id} 查看。`
       : goalText(this.view(this.row(goal.id)));
     const ref = `goal:${goal.name}:${goal.revision}:${sync ? 'sync' : goal.status}`;
     return Promise.resolve().then(() => this.notify?.(ref, message))
@@ -492,24 +492,24 @@ export function goalText(goal) {
     goal.objective !== goal.title ? goal.objective : '',
   ].filter(Boolean).join('\n');
   const excerpt = detail.length > 3000
-    ? detail.slice(0, 3000).toWellFormed() + '\n…完整内容见 Web Console 的「长期目标」。' : detail;
+    ? detail.slice(0, 3000).toWellFormed() + '\n…完整内容见 Web Console 的「目标」。' : detail;
   return [heading(goal), excerpt, command, goal.uri].filter(Boolean).join('\n');
 }
 
 export async function executeGoalCommand({ arg }, { board, owner, event }) {
-  if (!owner || event?.chatType !== 'p2p') return { ok: false, text: '只有已认证的 owner 可以在私聊中管理长期目标。' };
-  if (!board) return { ok: false, text: '长期目标需要启用 workers 调度和 OpenViking 工具。' };
+  if (!owner || event?.chatType !== 'p2p') return { ok: false, text: '只有已认证的 owner 可以在私聊中管理目标。' };
+  if (!board) return { ok: false, text: '目标功能需要启用 workers 调度和 OpenViking 工具。' };
   if (!arg || arg.toLowerCase() === 'list') {
     const goals = board.list();
     const more = goals.length > 20 ? `其余 ${goals.length - 20} 个目标可在 Web Console 中查看。` : '';
-    const list = goals.length ? goals.slice(0, 20).map(heading).join('\n') : '暂无长期目标。';
+    const list = goals.length ? goals.slice(0, 20).map(heading).join('\n') : '暂无目标。';
     return { ok: true, text: [list, more, HELP].filter(Boolean).join('\n\n') };
   }
   if (arg.toLowerCase() === 'help') return { ok: true, text: HELP };
   const show = /^(?:show\s+)?(t\d{1,6})$/i.exec(arg);
   if (show) {
     const row = board.row(show[1].toLowerCase());
-    return row ? { ok: true, text: goalText(board.view(row)) } : { ok: false, text: '找不到这个长期目标。' };
+    return row ? { ok: true, text: goalText(board.view(row)) } : { ok: false, text: '找不到这个目标。' };
   }
   const add = /^(?:add|create)\s+([\s\S]+)$/i.exec(arg);
   const command = /^(pause|resume|answer|retry|cancel)\s+(t\d{1,6})(?:\s+([\s\S]+))?$/i.exec(arg);
@@ -528,7 +528,7 @@ export async function executeGoalCommand({ arg }, { board, owner, event }) {
   } catch (error) {
     if (!(error instanceof GoalError)) throw error;
     const messages = {
-      goal_not_found: '找不到这个长期目标。', goal_state: '当前状态不支持此操作，请先查看目标详情。',
+      goal_not_found: '找不到这个目标。', goal_state: '当前状态不支持此操作，请先查看目标详情。',
       goal_sensitive: '请去掉密钥、凭证或控制字符再提交。', worker_unavailable: '当前 Worker 不可用，请检查 /worker 设置。',
       goal_identity: '实例标识或 OpenViking 身份配置无效，请检查实例配置。',
       goal_storage: '请先检查 OpenViking 连接和同步状态。', invalid_goal: `请检查参数，目标或答复最长 3000 字。\n${HELP}`,

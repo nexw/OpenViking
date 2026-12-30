@@ -375,7 +375,7 @@ test('queued budgeted steps yield to other work and pause while queued', async (
   const stop = executeTasksCommand(parseCommand('/tasks stop t1'), {
     event: { chatType: 'p2p', senderType: 'user' }, connectors: { isOwner: () => true }, tasks: s.tasks,
   });
-  assert.match(stop.text, /已取消长期目标 t1/);
+  assert.match(stop.text, /已取消目标 t1/);
   await s.finish(null);
   assert.equal(s.board.current('t1').status, 'cancelled');
 });

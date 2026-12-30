@@ -156,7 +156,7 @@ function helpContent(snapshot, publicView) {
         ['/skills', '查看已安装的 OpenViking Skills'],
         ['/worker', '打开 Worker 设置卡片；/worker slots <n> [reserved <m>] 设置全范围槽位'],
         ['/tasks [编号 | stop 编号]', '查看或停止后台任务'],
-        ['/goal', '管理长期目标，/goal add <目标和验收条件> 创建并分轮推进'],
+        ['/goal', '管理目标，/goal add <目标和验收条件> 创建并分轮推进'],
         ['/task <编号>', '查看后台任务详情'],
       ]],
       ['配置', [

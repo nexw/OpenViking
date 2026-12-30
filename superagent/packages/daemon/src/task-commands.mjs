@@ -540,9 +540,9 @@ export function executeTasksCommand(command, { event, connectors, tasks, now = D
       return { ok: false, text: `${taskId} 已结束（${STATUS[task.status] ?? task.status}），无需停止。` };
     }
     if (task.kanban_id) {
-      if (!tasks.kanban) return { ok: false, text: '长期目标需要启用 workers 调度和 OpenViking 工具。' };
+      if (!tasks.kanban) return { ok: false, text: '目标功能需要启用 workers 调度和 OpenViking 工具。' };
       const stopped = tasks.stop(taskId);
-      return { ok: true, text: stopped.status === 'done' ? `长期目标 ${taskId} 已完成。` : `已取消长期目标 ${taskId}，记录已保留。` };
+      return { ok: true, text: stopped.status === 'done' ? `目标 ${taskId} 已完成。` : `已取消目标 ${taskId}，记录已保留。` };
     }
     const reason = rest.slice(1).join(' ');
     tasks.stop(taskId, `owner /tasks stop${reason ? `: ${reason}` : ''}`);

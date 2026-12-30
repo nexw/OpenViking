@@ -208,7 +208,7 @@ export function goalView({ api, initial, alive, time, openTask, errorText, onUna
   }
 
   const root = h('div', { class: 'goal-page' }, alert,
-    !initial.enabled ? h('div', { class: 'note-box' }, t("长期目标需要启用 Workers 调度和 OpenViking 工具。"))
+    !initial.enabled ? h('div', { class: 'note-box' }, t("目标功能需要启用 Workers 调度和 OpenViking 工具。"))
       : [initial.writable ? composer : h('div', { class: 'note-box' }, t("当前为只读模式。请通过 ovsa console auth 配置 API Key，或在主人私聊中发送 /goal。")), board]);
   draw();
 

@@ -2386,23 +2386,23 @@ export class ActionService {
     throw blocked('invalid_input', `unsupported action "${action}" for task`);
   }
 
-  // Private long-term goals are restricted to direct-chat (p2p) messages from
+  // Private goals are restricted to direct-chat (p2p) messages from
   // the authenticated owner. Never expose or mutate them from group chats,
   // timers, bots, or workers.
   ownerDirectGoalDecision(input, caller) {
     const { row, check } = this.ownerOrTimerDecision(input, caller);
     if (check) {
-      throw blocked('owner_required', `Long-term goals require a direct message from the owner, not a timer reminder. ${NO_ACTION}`);
+      throw blocked('owner_required', `Goals require a direct message from the owner, not a timer reminder. ${NO_ACTION}`);
     }
     const event = normalizeEvent(JSON.parse(row.event_json));
     if (event.chatType !== 'p2p') {
-      throw blocked('owner_required', `Long-term goals are private and can only be viewed or managed in the owner's direct chat (p2p). ${NO_ACTION}`);
+      throw blocked('owner_required', `Goals are private and can only be viewed or managed in the owner's direct chat (p2p). ${NO_ACTION}`);
     }
     return { row, event };
   }
 
   async goalAction(input, caller) {
-    if (!this.goals) throw blocked('unsupported', `Long-term goals are not enabled on this instance. ${NO_ACTION}`);
+    if (!this.goals) throw blocked('unsupported', `Goals are not enabled on this instance. ${NO_ACTION}`);
     const { row } = this.ownerDirectGoalDecision(input, caller);
     const compact = (goal) => ({
       id: goal.id, revision: goal.revision, status: goal.status, turns: goal.turns, until: goal.until, batch: goal.batch,
@@ -2417,7 +2417,7 @@ export class ActionService {
     const mapGoalError = (error) => {
       if (!(error instanceof GoalError)) throw error;
       const notes = {
-        goal_not_found: 'No long-term goal with that id. Call goal(action="list") to see current goals.',
+        goal_not_found: 'No goal with that id. Call goal(action="list") to see current goals.',
         goal_stale: 'Goal revision is stale: call goal(action="get") or goal(action="list") to inspect the latest state and revision before retrying.',
         goal_state: 'This action is not valid in the goal\'s current state. Inspect the goal first.',
         goal_sensitive: 'Remove credentials, tokens or control characters from the goal text before submitting.',
@@ -2432,7 +2432,7 @@ export class ActionService {
     if (action === 'list') {
       const goals = this.goals.list().slice(0, 20).map(compact);
       return {
-        text: goals.length ? goals.map(summary).join('\n') : 'No long-term goals.',
+        text: goals.length ? goals.map(summary).join('\n') : 'No goals.',
         data: { goals },
       };
     }

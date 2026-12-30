@@ -1419,7 +1419,7 @@ const TASK_STOP_ERRORS = localized(() => ({
   api_key_required: t("配置管理台 API Key 后才能结束任务。"),
   task_already_ended: t("这个任务已经结束。"),
   tasks_disabled: t("这个实例没有启用后台任务。"),
-  goals_disabled: t("长期目标需要启用 Workers 调度和 OpenViking 工具。"),
+  goals_disabled: t("目标功能需要启用 Workers 调度和 OpenViking 工具。"),
   task_not_found: t("任务不存在，或不属于当前实例。"),
   router_unavailable: t("当前实例未运行或尚未升级，暂时无法结束任务。"),
 }));
@@ -1812,7 +1812,7 @@ async function openTask(taskId, card, { confirmStop = false } = {}) {
       stopping = true;
       stopError = '';
       drawStopArea();
-      let result = task.isGoal ? t("已取消长期目标，记录已保留。")
+      let result = task.isGoal ? t("已取消目标，记录已保留。")
         : t("已结束任务。请求人不会自动收到通知，未读的追加消息已交回 Router。");
       try {
         await api().stopTask(task.id, {});
@@ -3245,7 +3245,7 @@ async function renderOpenViking(seq) {
       memoryRecordTable(data.attached), memoryInputEvidence(data.inputMemory)));
 }
 
-// ---------------------------------------------------------------- Long-term goals
+// ---------------------------------------------------------------- Goals
 
 async function renderGoals(seq) {
   const instance = api();
@@ -3253,7 +3253,7 @@ async function renderGoals(seq) {
   if (seq !== state.seq) return;
   const view = goalView({ api: instance, initial, alive: () => state.seq === seq, time, openTask, errorText,
     onUnauthorized: () => showLogin() });
-  show(pageHead(t("长期目标"), [instanceName(), view.count], refreshButton(() => view.refresh(true))), view.root);
+  show(pageHead(t("目标"), [instanceName(), view.count], refreshButton(() => view.refresh(true))), view.root);
   if (initial.enabled) {
     clearPageRefresh();
     state.timer = setInterval(() => { if (drawer.hidden && seq === state.seq) void view.refresh(); }, 10_000);
@@ -4221,7 +4221,7 @@ const PAGES = localized(() => ({
   status: [t("概览"), renderStatus],
   activity: [t("活动轨迹"), renderActivity],
   tasks: [t("后台任务"), renderTasks],
-  goals: [t("长期目标"), renderGoals],
+  goals: [t("目标"), renderGoals],
   'router-review': [t("会话"), renderRouterReview],
   'task-history': [t("任务历程"), renderTaskHistory],
   quality: [t("质量分析"), async (seq) => {

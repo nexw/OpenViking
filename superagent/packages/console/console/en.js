@@ -1,6 +1,6 @@
 // English messages keyed by their Chinese source. {0}, {1}, … are positional values.
 export default {
-  "长期目标": "Long-term goals",
+  "目标": "Goals",
   "同步受阻": "Sync blocked",
   "正在同步": "Syncing",
   "等待答复": "Awaiting your answer",
@@ -30,7 +30,7 @@ export default {
   "返回": "Back",
   "确认取消": "Confirm cancellation",
   "取消后将停止执行，保留历史，无法再恢复。": "Cancelling stops work permanently and keeps the history.",
-  "已取消长期目标，记录已保留。": "Goal cancelled and history kept.",
+  "已取消目标，记录已保留。": "Goal cancelled and history kept.",
   "配置管理台 API Key 后可在页面取消目标，或在私聊发送 /goal cancel {0}": "Configure a console API key to cancel this goal here, or send /goal cancel {0} in direct chat",
   "执行记录": "Work history",
   "产出文件和链接": "Files and links",
@@ -48,7 +48,7 @@ export default {
   "暂无正在推进的目标": "No goals in progress",
   "暂无需要你处理的目标": "No goals need your attention",
   "完成或取消的目标会显示在这里": "Completed and cancelled goals appear here",
-  "长期目标需要启用 Workers 调度和 OpenViking 工具。": "Goals require the Workers scheduler and OpenViking tools.",
+  "目标功能需要启用 Workers 调度和 OpenViking 工具。": "Goals require the Workers scheduler and OpenViking tools.",
   "当前为只读模式。请通过 ovsa console auth 配置 API Key，或在主人私聊中发送 /goal。": "Read-only. Set up an API key with ovsa console auth or send /goal in the owner's direct chat.",
   "此 ID 已存在。": "This ID is already in use.",
   "新建 Profile": "New profile",
