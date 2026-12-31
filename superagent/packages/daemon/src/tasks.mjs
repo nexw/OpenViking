@@ -86,6 +86,9 @@ const MOVES_PER_ROUND = 2;
 const SUMMARY_CHARS = 600;
 const LEGACY_OWNER_REPORT_NOTE = 'for the owner: report to them privately';
 const REPORT_RETRY_MS = 1_000;
+// The CLI only needs to wrap up after a final task_report. A progress
+// report, or time spent working before a final report, has no such limit.
+const REPORT_EXIT_GRACE_MS = 30_000;
 const CANDIDATES = 3;
 // Tasks of one thread an input's hint may draw on past the working set.
 const THREAD_TASKS = 10;
@@ -945,7 +948,9 @@ export class TaskManager {
       }
       const id = this.nextId();
       const workdir = path.join(this.config.workspace, 'tasks', id);
-      if (!goal || goal.status === 'active') fs.mkdirSync(workdir, { recursive: true });
+      // Commit the goal's id first. Both immediate and backlog starts prepare
+      // the directory in runTurn, where failure blocks only that goal.
+      if (!goal) fs.mkdirSync(workdir, { recursive: true });
       this.db.prepare(`INSERT INTO tasks(id, title, status, origin_seq, origin_event, origin_instance, origin_scope, origin_chat,
         origin_thread, origin_message, origin_chat_type, origin_source, requester_id, requester_name, note, report_to_owner, leads, runtime, model, effort,
         worker_profile, asked_model, asked_effort, asked_runtime, asked_model_runtime, session_id, workdir, parent_id, created_at_ms, updated_at_ms)
@@ -1261,8 +1266,7 @@ export class TaskManager {
     }
     this.pending = this.pending.filter((id) => id !== taskId);
     this.progress?.end(taskId, 'stopped');
-    const slot = this.running.get(taskId);
-    slot?.handle?.stop?.();
+    this.running.get(taskId)?.stop?.();
     this.db.prepare("UPDATE tasks SET status = 'stopped', ended_at_ms = ?, updated_at_ms = ? WHERE id = ?").run(this.now(), this.now(), taskId);
     this.endRound(task, 'stopped');
     this.recordActivity('task.ended', { summary: `${taskId} stopped${reason ? `: ${reason}` : ''}`, metadata: { task: taskId, status: 'stopped' } });
@@ -1469,7 +1473,17 @@ export class TaskManager {
       if (this.progress && publicProgress) this.progress.submit(taskId, publicProgress);
     } else {
       const slot = this.running.get(taskId);
-      if (slot) slot.finalReported = true;
+      if (slot && !slot.finalReported) {
+        slot.finalReported = true;
+        slot.exitTimer = setTimeout(() => {
+          if (this.stopped || this.running.get(taskId) !== slot) return;
+          this.logger?.warn('task_report_exit_timeout', { task: taskId, turn: slot.turn });
+          // Keep the slot until the executor confirms exit. The usual
+          // afterTurn path consumes the filed report exactly once.
+          slot.stop();
+        }, REPORT_EXIT_GRACE_MS);
+        slot.exitTimer.unref?.();
+      }
       // The result supersedes any update still on its way.
       this.progress?.drop(taskId, 'final_report');
       this.db.prepare('UPDATE task_input_claims SET reported = 1 WHERE task_id = ?').run(taskId);
@@ -1774,7 +1788,14 @@ export class TaskManager {
       this.claimInputs(this.get(task.id), inputs);
     });
     this.tokens.set(token, task.id);
-    const slot = { handle: null, reserved, startedAt: this.now(), turn: task.turns + 1 };
+    const slot = {
+      handle: null, reserved, startedAt: this.now(), turn: task.turns + 1,
+      stop: () => {
+        // Revoke authority now. Retain the execution slot until done settles.
+        clearTimeout(slot.exitTimer);
+        if (this.tokens.delete(token)) slot.handle?.stop?.();
+      },
+    };
     this.running.set(task.id, slot);
     this.recordActivity('task.turn_started', { summary: `${task.id} ${task.title}`, metadata: { task: task.id, round: task.round ?? 1, turn: task.turns + 1, inputs: inputs.length } });
     let result;
@@ -1792,6 +1813,7 @@ export class TaskManager {
     } catch (error) {
       result = { text: '', error: safeError(error) };
     } finally {
+      clearTimeout(slot.exitTimer);
       this.tokens.delete(token);
       this.progress?.end(task.id);
       this.running.delete(task.id);
@@ -2477,6 +2499,6 @@ export class TaskManager {
     this.reportRetry = null;
     for (const timer of this.sweepTimers ?? []) clearTimeout(timer);
     this.sweepTimers = null;
-    for (const slot of this.running.values()) slot.handle?.stop?.();
+    for (const slot of this.running.values()) slot.stop?.();
   }
 }

@@ -88,7 +88,10 @@ function setup(t, { slots = 1 } = {}) {
     tasks = new TaskManager({ config, db, executor, inbox, slots, lineFor: (row) => row.content, logger });
     service.attachTasks(tasks, { runtime: () => 'codex', supports: () => true });
     board = new GoalBoard({ tasks, client, instanceId: 'primary', resolveWorker: () => service.resolveWorker(),
-      notify: (ref, text) => notices.push({ ref, text }), logger });
+      notify: (ref, text) => {
+        notices.push({ ref, text });
+        return service.notifyOwnerOf(ref, text, 'ov-kanban');
+      }, logger });
     service.attachGoals(board);
     tasks.restore();
     board.restore();
@@ -214,7 +217,9 @@ test('the turn limit, repetitive work, pause and cancellation cannot auto-restar
   const running = s.turns.at(-1);
   await s.command('/goal pause t1');
   assert.ok(running.stopped);
-  await assert.rejects(s.report(done), /closed/);
+  assert.equal(s.tasks.workerFor(running.authority), null, 'pause revokes the worker before the CLI exits');
+  await assert.rejects(s.report(done), { code: 'unknown_tool' });
+  assert.throws(() => s.tasks.report('t1', done), /closed/);
   await s.command('/goal resume t1');
   await settle();
   assert.equal(s.turns.length, 3, 'do not overlap a worker that is still exiting');
@@ -604,10 +609,14 @@ test('Router goal tool enforces owner p2p authority, deduplicates create, suppor
   assert.equal(edited.data.goal.status, 'active');
   assert.equal(s.tasks.get('t1').title, '逐项修复 CSV 导入和编码问题，并跑回归验证');
   assert.equal(s.tasks.get('t1').status, 'running');
+  await s.finish({ state: 'needs_user', question: '旧问题' });
+  assert.equal(s.board.current('t1').status, 'active');
+  assert.match(s.turns[1].prompt, /编码问题/);
+  assert.doesNotMatch(s.turns[1].prompt, /旧问题/);
   await s.finish({ state: 'needs_user', question: '先跑 staging 吗？' });
   const hint = s.board.hintFor({ chatType: 'p2p' }, { owner: true });
   assert.match(hint, /\[daemon goals\]/);
-  assert.match(hint, /t1 \[needs_user rev=\d+ 1\/7\]/);
+  assert.match(hint, /t1 \[needs_user rev=\d+ 2\/7\]/);
   assert.match(hint, /先跑 staging 吗？/);
   assert.equal(s.board.hintFor({ chatType: 'group' }, { owner: true }), '');
   assert.equal(s.board.hintFor({ chatType: 'p2p' }, { owner: false }), '');
@@ -621,22 +630,22 @@ test('Router goal tool enforces owner p2p authority, deduplicates create, suppor
   });
   assert.equal(answered.data.goal.status, 'active');
   await settle();
-  assert.equal(s.turns.length, 2);
-  assert.match(s.turns[1].prompt, /编码问题/);
-  assert.match(s.turns[1].prompt, /先跑 staging 吗？ → 只用 staging 跑/);
+  assert.equal(s.turns.length, 3);
+  assert.match(s.turns[2].prompt, /编码问题/);
+  assert.match(s.turns[2].prompt, /先跑 staging 吗？ → 只用 staging 跑/);
   const p2pPause = s.inbound({ eventId: 'ev-p2p-pause', messageId: 'om-p2p-pause', text: '先暂停 t1' });
   const paused = await s.routerGoal({ action: 'pause', goal_id: 't1', revision: answered.data.goal.revision, decision_id: p2pPause.event_id });
   assert.equal(paused.data.goal.status, 'paused');
-  s.turns[1].finish({});
+  s.turns[2].finish({});
   await settle();
   const p2pResume = s.inbound({ eventId: 'ev-p2p-resume', messageId: 'om-p2p-resume', text: '继续 t1，最多再跑 3 轮' });
   const resumed = await s.routerGoal({
     action: 'resume', goal_id: 't1', revision: paused.data.goal.revision, text: '已确认环境', rounds: 3, decision_id: p2pResume.event_id,
   });
   assert.equal(resumed.data.goal.status, 'active');
-  assert.equal(resumed.data.goal.until, 5);
+  assert.equal(resumed.data.goal.until, 6);
   await settle();
-  assert.equal(s.turns.length, 3);
+  assert.equal(s.turns.length, 4);
   const p2pCancel = s.inbound({ eventId: 'ev-p2p-cancel', messageId: 'om-p2p-cancel', text: '取消 t1 吧' });
   const cancelled = await s.routerGoal({ action: 'cancel', goal_id: 't1', revision: resumed.data.goal.revision, decision_id: p2pCancel.event_id });
   assert.equal(cancelled.data.goal.status, 'cancelled');
@@ -985,4 +994,224 @@ test('cancel during start resolveWorker() wins and delayed start fails with goal
   await settle();
   assert.equal(s.board.current('t1').status, 'cancelled');
   assert.equal(s.turns.length, 0);
+});
+
+test('a filed goal question stops an overdue CLI, holds the slot until exit and settles once', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const s = setup(t);
+  await s.add();
+  const [worker] = s.turns;
+  await s.report({ state: 'progress', summary: 'Reading the samples' });
+  t.mock.timers.tick(60_000);
+  assert.equal(worker.stopped, false);
+  await s.report({ state: 'needs_user', question: 'Which sample?' });
+  await s.board.create('Unrelated goal', 1);
+  await settle();
+  t.mock.timers.tick(29_999);
+  assert.equal(worker.stopped, false);
+  t.mock.timers.tick(1);
+  assert.equal(worker.stopped, true);
+  assert.equal(s.tasks.workerFor(worker.authority), null);
+  assert.equal(s.turns.length, 1, 'the first process has not exited yet');
+  await s.finish(null, { error: 'stopped' }, worker);
+  assert.equal(s.turns[1].task.id, 't2');
+  assert.equal(s.board.current('t1').status, 'needs_user');
+  assert.equal(s.board.current('t1').turns, 1);
+  assert.match(s.notices[0].text, /Which sample/);
+  await s.finish(done);
+  s.boot();
+  t.mock.timers.tick(86_400_000);
+  await settle();
+  assert.equal(s.turns.length, 2);
+  assert.equal(s.notices.length, 2, 'one question and one result');
+  assert.equal(s.turns[1].stopped, false, 'the settled turn left no exit timer');
+});
+
+test('an immediate start with a directory collision reserves its id and leaves the next slot usable', async (t) => {
+  const s = setup(t);
+  const dir = path.join(s.workspace, 'tasks');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 't1'), 'preserve');
+  await s.add();
+  assert.equal(s.board.current('t1').status, 'blocked');
+  assert.equal(s.board.current('t1').turns, 0);
+  assert.match(s.notices[0].text, /工作目录/);
+  assert.equal(s.tasks.running.size, 0);
+  s.boot();
+  await settle();
+  assert.equal(s.turns.length, 0);
+  await s.add();
+  assert.equal(s.turns[0].task.id, 't2');
+  await s.finish(done);
+  assert.equal(fs.readFileSync(path.join(dir, 't1'), 'utf8'), 'preserve');
+});
+
+test('old questions, blockers and next steps stay in history across recovery and interruption', async (t) => {
+  const s = setup(t);
+  const edit = () => s.board.apply({ action: 'edit', id: 't1', text: 'Use local samples only ' + s.turns.length });
+  const { uri } = await s.add();
+  await edit();
+  await s.finish({ ...step('OUTDATED_NEXT'), artifacts: ['OUTDATED_FILE.md'] });
+  assert.equal(s.turns.length, 2);
+  assert.doesNotMatch(s.turns[1].prompt, /OUTDATED_NEXT/);
+  await edit();
+  await s.report({ state: 'needs_user', question: 'OUTDATED_QUESTION' });
+  s.boot();
+  await settle();
+  assert.equal(s.turns.length, 3);
+  assert.doesNotMatch(s.turns[2].prompt, /OUTDATED_QUESTION/);
+  await edit();
+  await s.report({ state: 'blocked', summary: 'OUTDATED_BLOCKER' });
+  await s.command('/goal pause t1');
+  await s.finish(null);
+  assert.equal(s.board.current('t1').status, 'paused');
+  assert.equal(s.notices.length, 0);
+  const archive = [...s.client.files].find(([key]) => key.includes('/archive/'))[1].content;
+  assert.match(archive, /OUTDATED_NEXT[\s\S]*OUTDATED_FILE[\s\S]*OUTDATED_QUESTION[\s\S]*OUTDATED_BLOCKER/);
+  assert.doesNotMatch(s.client.files.get(uri).content, /OUTDATED_/);
+  await s.command('/goal resume t1 --rounds 1');
+  await settle();
+  await edit();
+  await s.finish({ state: 'blocked', summary: 'OUTDATED_LIMIT' });
+  assert.equal(s.board.current('t1').status, 'paused', 'an edit cannot extend the budget');
+  assert.doesNotMatch(s.board.current('t1').reason, /OUTDATED_LIMIT/);
+  assert.equal(s.turns.length, 4);
+});
+
+test('replacing an objective retires a settled question without treating the edit as an answer', async (t) => {
+  const s = setup(t);
+  await s.add();
+  await s.finish({ state: 'needs_user', question: 'Use external staging?' });
+  await s.board.apply({ action: 'edit', id: 't1', text: 'Use local files only' });
+  await settle();
+  assert.equal(s.turns.length, 1);
+  assert.equal(s.board.current('t1').status, 'paused');
+  assert.equal(s.board.current('t1').question, '');
+  assert.equal((await s.command('/goal answer t1 yes')).ok, false);
+  await s.command('/goal resume t1');
+  await settle();
+  assert.match(s.turns[1].prompt, /Use local files only/);
+  assert.doesNotMatch(s.turns[1].prompt, /external staging/);
+});
+
+test('the first question retries offline delivery with its original key, then never nudges', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const s = setup(t);
+  const channel = s.service.connectors;
+  channel.available = () => false;
+  await s.add();
+  await s.finish({ state: 'needs_user', question: 'Which sample?' });
+  assert.equal(s.board.row('t1').notify_pending, 1);
+  assert.equal(channel.calls.length, 0);
+  const ref = s.notices[0].ref;
+  await s.board.apply({ action: 'edit', id: 't1', limit: 4 });
+  await settle();
+  t.mock.timers.tick(4_999);
+  await settle();
+  assert.equal(s.notices.length, 1, 'a budget edit does not bypass backoff');
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(s.notices.length, 2);
+  assert.equal(channel.calls.length, 0);
+  channel.available = () => true;
+  t.mock.timers.tick(29_999);
+  await settle();
+  assert.equal(channel.calls.length, 0);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.deepEqual(s.notices.map((n) => n.ref), [ref, ref, ref]);
+  assert.equal(channel.calls.length, 1);
+  assert.match(channel.calls[0].input.content.text, /Which sample/);
+  assert.equal(s.board.row('t1').notify_pending, 0);
+  s.boot();
+  t.mock.timers.tick(7 * 86_400_000);
+  await settle();
+  assert.equal(channel.calls.length, 1);
+  assert.equal(s.board.current('t1').status, 'needs_user');
+  assert.equal(s.turns.length, 1);
+  assert.equal(s.tasks.running.size, 0);
+});
+
+test('a missing private target leaves the first notice recoverable on restart', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const s = setup(t);
+  const { owners, calls } = s.service.connectors;
+  delete owners.lark;
+  await s.add();
+  await s.finish({ state: 'blocked', summary: 'Waiting for local samples' });
+  assert.equal(s.board.row('t1').notify_pending, 1);
+  assert.equal(calls.length, 0);
+  const ref = s.notices[0].ref;
+  owners.lark = s.owner;
+  // Upgrade an existing board that only stored the pending bit.
+  s.db.exec('ALTER TABLE ov_goals DROP COLUMN notify_revision');
+  s.boot();
+  await settle();
+  t.mock.timers.tick(86_400_000);
+  await settle();
+  assert.deepEqual(s.notices.map((n) => n.ref), [ref, ref]);
+  assert.equal(calls.length, 1);
+  assert.equal(s.board.row('t1').notify_pending, 0);
+  assert.equal(s.turns.length, 1);
+});
+
+test('answering during backoff retires the missing notice before the connector recovers', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const s = setup(t);
+  const channel = s.service.connectors;
+  channel.available = () => false;
+  await s.add();
+  await s.finish({ state: 'needs_user', question: 'Which sample?' });
+  await s.board.apply({ action: 'answer', id: 't1', text: 'Sample A' });
+  await settle();
+  channel.available = () => true;
+  t.mock.timers.tick(86_400_000);
+  await settle();
+  assert.equal(channel.calls.length, 0);
+  assert.equal(s.board.row('t1').notify_pending, 0);
+  assert.equal(s.turns.length, 2);
+  await s.finish(done);
+  assert.equal(channel.calls.length, 1);
+  assert.match(channel.calls[0].input.content.text, /Ready for review/);
+});
+
+test('an uncertain send is left to the outbox, without a local resend timer', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const s = setup(t);
+  let attempts = 0;
+  s.service.connectors.invoke = async () => { attempts++; throw new Error('reply lost'); };
+  await s.add();
+  await s.finish({ state: 'needs_user', question: 'Which sample?' });
+  t.mock.timers.tick(7 * 86_400_000);
+  await settle();
+  assert.equal(attempts, 1);
+  assert.equal(s.board.row('t1').notify_pending, 1);
+  assert.equal(s.board.row('t1').sync_error, null);
+  assert.equal(s.board.current('t1').status, 'needs_user');
+});
+
+test('a crash after the outbox sent a question replays the same key across a budget edit', async (t) => {
+  const s = setup(t);
+  const sent = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const notify = s.board.notify;
+  s.board.notify = async (...args) => {
+    const result = await notify(...args);
+    sent.resolve();
+    await release.promise;
+    return result;
+  };
+  await s.add();
+  await s.finish({ state: 'needs_user', question: 'Which sample?' });
+  await sent.promise;
+  assert.equal(s.service.connectors.calls.length, 1);
+  await s.board.apply({ action: 'edit', id: 't1', limit: 3 });
+  s.boot();
+  release.resolve();
+  await settle();
+  assert.equal(s.notices.length, 2);
+  assert.equal(s.notices[0].ref, s.notices[1].ref);
+  assert.equal(s.service.connectors.calls.length, 1);
+  assert.equal(s.board.row('t1').notify_pending, 0);
+  assert.equal(s.board.current('t1').status, 'needs_user');
 });

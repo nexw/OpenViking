@@ -73,7 +73,13 @@ async function read(client, uri) {
   }
 }
 
-async function write(client, uri, current, text, append = false) {
+async function write(client, uri, current, text, append, signal) {
+  // A read or partial publish can outlive its daemon. Let the replacement
+  // replay the queued bytes instead of starting another write after stop.
+  const send = (route, body) => {
+    signal?.throwIfAborted();
+    return client.json(route, body);
+  };
   const mode = current.hash === null ? 'create' : append ? 'append' : 'replace';
   const payload = { uri, mode, content: text, wait: false };
   if (mode !== 'create' && current.version != null) {
@@ -82,7 +88,7 @@ async function write(client, uri, current, text, append = false) {
     payload.expected_timestamp_version = current.version;
   }
   try {
-    await client.json('/api/v1/content/write', payload);
+    await send('/api/v1/content/write', payload);
   } catch (error) {
     // Older OV versions require an existing parent on first creation.
     if (mode !== 'create' || error.httpStatus !== 404) throw error;
@@ -90,11 +96,11 @@ async function write(client, uri, current, text, append = false) {
     let dir = 'viking://~/resources';
     for (const part of parts) {
       dir += `/${part}`;
-      try { await client.json('/api/v1/fs/mkdir', { uri: dir }); } catch (mkdirError) {
+      try { await send('/api/v1/fs/mkdir', { uri: dir }); } catch (mkdirError) {
         if (mkdirError.ovCode !== 'ALREADY_EXISTS' && mkdirError.httpStatus !== 409) throw mkdirError;
       }
     }
-    await client.json('/api/v1/content/write', payload);
+    await send('/api/v1/content/write', payload);
   }
 }
 
@@ -102,7 +108,7 @@ async function write(client, uri, current, text, append = false) {
 // partial publish (archive only) or a lost reply can be replayed safely.
 // Never recreate a previously published file that disappeared or overwrite
 // another agent's changes. Use timestamp preconditions when OV returns them.
-export async function publishKanban(client, path, change, previous) {
+export async function publishKanban(client, path, change, previous, signal) {
   const file = await read(client, path.uri);
   const hash = digest(change.body);
   if (file.hash !== previous.file_hash && file.hash !== hash) throw conflict();
@@ -110,7 +116,7 @@ export async function publishKanban(client, path, change, previous) {
   if (change.archive) {
     const archive = await read(client, path.archive);
     if (archive.hash === archiveHash) {
-      await write(client, path.archive, archive, change.archive, true);
+      await write(client, path.archive, archive, change.archive, true, signal);
       archiveHash = digest(archive.text + change.archive);
     } else if (archive.text.endsWith(change.archive)
       && (archiveHash === null ? archive.text === change.archive
@@ -118,7 +124,7 @@ export async function publishKanban(client, path, change, previous) {
       archiveHash = archive.hash;
     } else throw conflict();
   }
-  if (file.hash !== hash) await write(client, path.uri, file, change.body);
+  if (file.hash !== hash) await write(client, path.uri, file, change.body, false, signal);
   return { hash, archiveHash };
 }
 

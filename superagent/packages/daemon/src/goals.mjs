@@ -6,13 +6,16 @@ import { redactSensitive } from './logger.mjs';
 import { fold, kanbanPath, publishKanban, taskMarkdown, verifyKanban } from './ov-kanban.mjs';
 
 const DEFAULT_TURNS = 5;
+// Retry only a notice that could not reach the connector. These are attempts
+// at the first delivery, never reminders for an unanswered question.
+const NOTICE_BACKOFF_MS = [5_000, 30_000, 120_000, 600_000, 3_600_000];
 const TERMINAL = new Set(['done', 'cancelled']);
 const BACKLOG = new Set(['proposed', 'open']);
 const INITIAL_STATES = new Set(['active', 'open', 'proposed']);
 const TX = `
   CREATE TABLE IF NOT EXISTS ov_goals (
     task_id TEXT PRIMARY KEY, namespace TEXT NOT NULL, document TEXT NOT NULL,
-    file_hash TEXT, archive_hash TEXT, sync_error TEXT, notify_pending INTEGER NOT NULL DEFAULT 0,
+    file_hash TEXT, archive_hash TEXT, sync_error TEXT, notify_pending INTEGER NOT NULL DEFAULT 0, notify_revision INTEGER,
     updated_at_ms INTEGER NOT NULL, origin_event TEXT, dedupe_key TEXT, origin_scope TEXT
   );
   CREATE TABLE IF NOT EXISTS ov_goal_writes (
@@ -66,6 +69,7 @@ export class GoalBoard {
     this.db = tasks.db;
     this.db.exec(TX);
     const cols = new Set(this.db.prepare('PRAGMA table_info(ov_goals)').all().map(({ name }) => name));
+    if (!cols.has('notify_revision')) this.db.exec('ALTER TABLE ov_goals ADD COLUMN notify_revision INTEGER');
     if (!cols.has('origin_event')) this.db.exec('ALTER TABLE ov_goals ADD COLUMN origin_event TEXT');
     if (!cols.has('dedupe_key')) this.db.exec('ALTER TABLE ov_goals ADD COLUMN dedupe_key TEXT');
     if (!cols.has('origin_scope')) this.db.exec('ALTER TABLE ov_goals ADD COLUMN origin_scope TEXT');
@@ -75,8 +79,11 @@ export class GoalBoard {
     tasks.kanban = this;
     this.running = new Map();
     this.requested = new Set();
-    this.stopped = false;
+    this.noticeRetries = new Map();
+    this.lifecycle = new AbortController();
   }
+
+  get stopped() { return this.lifecycle.signal.aborted; }
 
   row(id) {
     return this.db.prepare('SELECT * FROM ov_goals WHERE task_id = ?').get(id);
@@ -160,9 +167,15 @@ export class GoalBoard {
     goal.updatedAt = this.now();
     goal.revision++;
     goal.log.push({ at: goal.updatedAt, text: action });
-    const archive = fold(goal, replaced, this.current(goal.id).status);
-    this.db.prepare('UPDATE ov_goals SET document = ?, updated_at_ms = ?, notify_pending = ? WHERE task_id = ?')
-      .run(JSON.stringify(goal), goal.updatedAt, Number(notify), goal.id);
+    const row = this.row(goal.id);
+    const previous = JSON.parse(row.document);
+    const archive = fold(goal, replaced, previous.status);
+    // A budget edit neither answers the question nor creates another notice.
+    // Keep the original outbox key even if a send is already in flight.
+    const keepNotice = action === 'edit' && previous.objective === goal.objective && row.notify_pending;
+    const noticeRevision = notify ? goal.revision : keepNotice ? row.notify_revision ?? previous.revision : null;
+    this.db.prepare('UPDATE ov_goals SET document = ?, updated_at_ms = ?, notify_pending = ?, notify_revision = ? WHERE task_id = ?')
+      .run(JSON.stringify(goal), goal.updatedAt, Number(noticeRevision != null), noticeRevision, goal.id);
     this.db.prepare('INSERT INTO ov_goal_writes(task_id, revision, body, archive) VALUES (?, ?, ?, ?)')
       .run(goal.id, goal.revision, taskMarkdown(goal), archive);
     const running = goal.status === 'active' && this.tasks.running.has(goal.id) && !this.tasks.running.get(goal.id)?.checking;
@@ -255,6 +268,15 @@ export class GoalBoard {
           goal.objective = nextObjective;
           goal.title = Array.from(line(nextObjective)).slice(0, 100).join('');
           goal.criteriaVersion = (goal.criteriaVersion ?? 1) + 1;
+          if (goal.next) replaced.push(`- [ ] ${goal.next}`);
+          goal.next = '';
+          if (goal.status === 'needs_user' || goal.status === 'blocked') {
+            // Editing a waiting goal is not permission to run it again.
+            replaced.push(goal.question, goal.reason);
+            goal.question = '';
+            goal.status = 'paused';
+            goal.reason = '验收条件已更新，请确认后恢复推进。';
+          }
           titleChanged = true;
         }
       }
@@ -347,7 +369,7 @@ export class GoalBoard {
     this.tasks.pending = this.tasks.pending.filter((item) => item !== id);
     if (reservation) {
       reservation.interrupted = true;
-      reservation.handle?.stop?.();
+      reservation.stop?.();
     }
     return this.tasks.get(id);
   }
@@ -371,10 +393,22 @@ export class GoalBoard {
     const replaced = [];
     goal.turns = task.turns;
     const step = report?.kanban_json ? JSON.parse(report.kanban_json) : null;
+    const seenCriteria = task.kanban_criteria_version ?? 1;
+    if (report && seenCriteria !== (goal.criteriaVersion ?? 1)) {
+      // This covers normal exit, interruption and crash recovery. Keep the
+      // old report as evidence, never as a decision or an instruction.
+      if (step) goal.progress.push(`#${task.turns}（旧验收条件 v${seenCriteria}） ${line(report.summary)} · ${line(step.evidence)}`);
+      replaced.push(`#${task.turns} v${seenCriteria} · ${report.state}`, clean(report.summary),
+        clean(report.question), clean(step?.evidence), clean(step?.next), clean(report.draft),
+        ...JSON.parse(report.artifacts_json ?? '[]').map(line));
+      goal.next = '按更新后的目标和验收条件核验剩余项。';
+      if (task.turns >= goal.until) {
+        goal.status = 'paused';
+        goal.reason = '本轮启动后目标验收条件已更新，原执行结果已保留为历史，请恢复后按新条件继续验证。';
+      }
+      return replaced;
+    }
     if (report?.state === 'done' && step) {
-      const expectedCriteria = goal.criteriaVersion ?? 1;
-      const seenCriteria = task.kanban_criteria_version ?? expectedCriteria;
-      const staleCriteria = step.complete && seenCriteria < expectedCriteria;
       const progress = `#${task.turns} ${line(report.summary)} · ${line(step.evidence)}`;
       const repeated = !step.complete && goal.next === line(step.next)
         && goal.progress.at(-1)?.replace(/^#\d+ /, '') === progress.replace(/^#\d+ /, '');
@@ -387,24 +421,13 @@ export class GoalBoard {
         goal.artifacts = all.slice(-20);
         replaced.push(...all.slice(0, -20));
       }
-      if (staleCriteria) {
-        // The objective changed after this worker claimed its turn. Keep its
-        // evidence as history, but never certify the new acceptance criteria.
-        if (clean(report.draft)) replaced.push(clean(report.draft));
-        goal.next = '按更新后的目标和验收条件核验剩余项。';
-        if (task.turns >= goal.until) {
-          goal.status = 'paused';
-          goal.reason = '本轮启动后目标验收条件已更新，原执行结果已保留为历史，请恢复后按新条件继续验证。';
-        }
-      } else {
-        goal.next = step.complete ? '' : line(step.next);
-        if (step.complete) {
-          goal.status = 'done';
-          goal.result = clean(report.draft);
-        } else if (repeated || task.turns >= goal.until) {
-          goal.status = 'paused';
-          goal.reason = repeated ? '连续两轮结果和下一步相同，已暂停。' : '已用完本批轮数。';
-        }
+      goal.next = step.complete ? '' : line(step.next);
+      if (step.complete) {
+        goal.status = 'done';
+        goal.result = clean(report.draft);
+      } else if (repeated || task.turns >= goal.until) {
+        goal.status = 'paused';
+        goal.reason = repeated ? '连续两轮结果和下一步相同，已暂停。' : '已用完本批轮数。';
       }
     } else if (report?.state === 'needs_user') {
       goal.status = 'needs_user';
@@ -424,12 +447,33 @@ export class GoalBoard {
     this.tasks.transaction(() => this.save(goal, `#${task.turns} → ${goal.status}`, replaced, goal.status !== 'active'));
   }
 
-  notice(goal, sync = false) {
+  clearNoticeRetry(id) {
+    clearTimeout(this.noticeRetries.get(id)?.timer);
+    this.noticeRetries.delete(id);
+  }
+
+  retryNotice(id, revision) {
+    const attempt = this.noticeRetries.get(id)?.attempt ?? 0;
+    const delay = NOTICE_BACKOFF_MS[Math.min(attempt, NOTICE_BACKOFF_MS.length - 1)];
+    const retry = { revision, attempt: attempt + 1, timer: null };
+    retry.timer = setTimeout(() => {
+      retry.timer = null;
+      this.wake(id);
+    }, delay);
+    retry.timer.unref?.();
+    this.noticeRetries.set(id, retry);
+  }
+
+  async notice(goal, sync = false, revision = goal.revision) {
     const message = sync ? `目标 ${goal.id} 看板同步受阻，已停止自动推进。请用 /goal ${goal.id} 查看。`
       : goalText(this.view(this.row(goal.id)));
-    const ref = `goal:${goal.name}:${goal.revision}:${sync ? 'sync' : goal.status}`;
-    return Promise.resolve().then(() => this.notify?.(ref, message))
-      .catch(() => this.logger?.warn('goal_notice_failed', { task: goal.id }));
+    const ref = `goal:${goal.name}:${revision}:${sync ? 'sync' : goal.status}`;
+    try {
+      return await this.notify?.(ref, message);
+    } catch {
+      this.logger?.warn('goal_notice_failed', { task: goal.id });
+      return { ok: false, stage: 'unknown' };
+    }
   }
 
   wake(id) {
@@ -510,17 +554,32 @@ export class GoalBoard {
       if (!row || row.sync_error) return;
       const goal = JSON.parse(row.document);
       this.checkIdentity(row, goal);
+      const noticeRevision = row.notify_pending ? row.notify_revision ?? goal.revision : null;
+      const retry = this.noticeRetries.get(id);
+      if (retry && retry.revision !== noticeRevision) this.clearNoticeRetry(id);
       const change = this.db.prepare('SELECT * FROM ov_goal_writes WHERE task_id = ? ORDER BY revision LIMIT 1').get(id);
       if (!change) {
         // Never announce completion before publishing the final file.
         // The existing owner outbox deduplicates this key after a crash.
         if (row.notify_pending) {
+          if (this.noticeRetries.get(id)?.timer) return;
           await verifyKanban(this.client, goal);
           if (this.stopped) return;
           if (goal.revision !== this.current(id).revision) continue;
-          await this.notice(goal);
+          const result = await this.notice(goal, false, noticeRevision);
           if (this.stopped) return;
-          this.db.prepare('UPDATE ov_goals SET notify_pending = 0 WHERE task_id = ? AND document = ?').run(id, row.document);
+          const latest = this.row(id);
+          if (!latest.notify_pending || (latest.notify_revision ?? goal.revision) !== noticeRevision) continue;
+          if (!result?.ok) {
+            // An ambiguous send belongs to the durable outbox. Do not retry
+            // it here. On restart the same key goes through its replay policy.
+            if (result?.stage === 'no-target' || result?.error?.code === 'connector_unavailable') {
+              this.retryNotice(id, noticeRevision);
+            }
+            return;
+          }
+          this.clearNoticeRetry(id);
+          this.db.prepare('UPDATE ov_goals SET notify_pending = 0, notify_revision = NULL WHERE task_id = ?').run(id);
           continue;
         }
         if (goal.status !== 'active' || this.tasks.running.has(id) || this.tasks.get(id).status !== 'waiting') return;
@@ -529,7 +588,7 @@ export class GoalBoard {
         return;
       }
       const path = kanbanPath(goal.instance, goal.name);
-      const { hash, archiveHash } = await publishKanban(this.client, path, change, row);
+      const { hash, archiveHash } = await publishKanban(this.client, path, change, row, this.lifecycle.signal);
       if (this.stopped) return;
       this.tasks.transaction(() => {
         this.db.prepare('UPDATE ov_goals SET file_hash = ?, archive_hash = ? WHERE task_id = ?').run(hash, archiveHash, id);
@@ -560,7 +619,10 @@ export class GoalBoard {
     }
   }
 
-  stop() { this.stopped = true; }
+  stop() {
+    this.lifecycle.abort();
+    for (const id of this.noticeRetries.keys()) this.clearNoticeRetry(id);
+  }
 }
 
 const LABELS = { proposed: '待确认建议', open: '待办', active: '推进中', paused: '已暂停', needs_user: '等待答复', blocked: '受阻', done: '已完成', cancelled: '已取消' };

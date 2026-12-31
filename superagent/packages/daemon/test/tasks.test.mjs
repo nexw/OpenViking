@@ -1348,6 +1348,25 @@ describe('TaskManager', () => {
     assert.equal(executor.turns[1].task.native_session, null);
   });
 
+  it('settles a final chat report once when its worker never exits voluntarily', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { tasks, executor, relayed } = setup(t, { slots: 1, reservedSlots: 0 });
+    tasks.create({ rows: [row()], title: 'X', runtime: 'pi' });
+    const [first] = executor.turns;
+    tasks.report('t1', { state: 'done', draft: 'Verified' });
+    tasks.create({ rows: [row()], title: 'Y', runtime: 'pi' });
+    t.mock.timers.tick(30_000);
+    await settle();
+    assert.equal(first.stopped, true);
+    assert.equal(tasks.workerFor(first.authority), null);
+    assert.equal(tasks.get('t1').status, 'done');
+    assert.equal(relayed.length, 1);
+    assert.match(relayed[0].item.text, /Verified/);
+    assert.equal(executor.turns[1].task.id, 't2');
+    t.mock.timers.tick(60_000);
+    assert.equal(executor.turns[1].stopped, false, 'a worker still doing its work has no exit deadline');
+  });
+
   it('keeps a final report its worker filed before a passing failure, and does not run the turn again', async (t) => {
     const { tasks, executor, relayed, db } = setup(t);
     tasks.create({ rows: [row({ content: '修一下这个 bug 并提 PR' })], title: 'X', runtime: 'pi' });
