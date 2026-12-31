@@ -6,6 +6,7 @@ import { t } from './i18n.js';
 
 export function goalLane(goal) {
   if (goal.syncError) return 'attention';
+  if (['proposed', 'open'].includes(goal.status)) return 'backlog';
   if (goal.status === 'active') return 'active';
   return ['done', 'cancelled'].includes(goal.status) ? 'finished' : 'attention';
 }
@@ -13,6 +14,7 @@ export function goalLane(goal) {
 export function goalActions(goal) {
   if (goal.syncError) return ['retry', ...(['done', 'cancelled'].includes(goal.status) ? [] : ['cancel'])];
   return {
+    proposed: ['start', 'approve', 'cancel'], open: ['start', 'cancel'],
     active: ['pause', 'cancel'], paused: ['resume', 'cancel'], blocked: ['resume', 'cancel'],
     needs_user: ['answer', 'cancel'],
   }[goal.status] ?? [];
@@ -23,6 +25,7 @@ function label(goal) {
   if (goal.pending) return t("正在同步");
   if (goal.status === 'active') return goal.worker === 'running' ? t("执行中") : t("排队中");
   return {
+    proposed: t("待确认建议"), open: t("待办"),
     paused: t("已暂停"), blocked: t("受阻"), needs_user: t("等待答复"),
     done: t("已完成"), cancelled: t("已取消"),
   }[goal.status];
@@ -43,6 +46,7 @@ function explain(code) {
 }
 
 const buttons = () => ({
+  start: t("开始推进"), approve: t("收入待办"),
   pause: t("暂停"), resume: t("继续推进"), answer: t("答复并继续"), cancel: t("取消目标"), retry: t("重试同步"),
 });
 
@@ -63,10 +67,16 @@ export function goalView({ api, initial, alive, time, openTask, errorText, onUna
   const input = h('textarea', { id: 'goal-objective', rows: 2, maxlength: 3000, required: true,
     placeholder: t("例如，逐项修复导入失败的用例，直到回归测试全部通过。") });
   const create = h('button', { class: 'btn primary', type: 'submit' }, t("创建并推进"));
+  const backlog = h('button', { class: 'btn', type: 'button', onclick: () => {
+    if (!input.value.trim()) return input.focus();
+    if (!rounds.reportValidity()) return;
+    void change({ action: 'create', status: 'open', text: input.value.trim(), limit: Number(rounds.value) }, () => { input.value = ''; });
+  } }, t("加入待办"));
   composer.append(h('label', { for: input.id }, t("目标和验收条件")), input,
     h('div', { class: 'goal-controls' },
       h('label', {}, t("每批最多"), rounds, t("轮")),
-      h('span', { class: 'muted' }, t("每轮验证一步，等待答复、受阻或达到上限时停止。")), create));
+      h('span', { class: 'muted' }, t("每轮验证一步，等待答复、受阻或达到上限时停止。")),
+      h('div', { class: 'goal-submit' }, backlog, create)));
   composer.addEventListener('submit', (event) => {
     event.preventDefault();
     if (!input.value.trim()) return input.focus();
@@ -105,9 +115,10 @@ export function goalView({ api, initial, alive, time, openTask, errorText, onUna
     const editor = h('form', { class: 'goal-edit', hidden: true });
     function select(action) {
       const request = { action, id: goal.id, revision: goal.revision };
-      if (action === 'pause' || action === 'retry') return void change(request);
+      if (action === 'pause' || action === 'retry' || action === 'approve') return void change(request);
       const cancel = action === 'cancel';
       const answer = action === 'answer';
+      const dismiss = cancel && goal.status === 'proposed';
       const limit = h('input', { type: 'number', min: 1, max: 50, value: goal.batch ?? 5, required: true });
       const text = h('textarea', { rows: 2, maxlength: 3000, required: answer,
         'aria-label': answer ? t("你的答复") : t("补充说明（可选）"),
@@ -118,8 +129,8 @@ export function goalView({ api, initial, alive, time, openTask, errorText, onUna
         controls.querySelector('button')?.focus();
       } }, t("返回"));
       const submit = h('button', { class: `btn small ${cancel ? 'danger' : 'primary'}`, type: 'submit' },
-        cancel ? t("确认取消") : buttons()[action]);
-      const fields = cancel ? [h('p', {}, t("取消后将停止执行，保留历史，无法再恢复。"))]
+        dismiss ? t("确认驳回") : cancel ? t("确认取消") : buttons()[action]);
+      const fields = cancel ? [h('p', {}, dismiss ? t("驳回后此建议将移入已结束，不再推进。") : t("取消后将停止执行，保留历史，无法再恢复。"))]
         : [text, h('div', { class: 'goal-controls' }, h('label', {}, t("每批最多"), limit, t("轮")))];
       editor.replaceChildren(...fields, h('div', { class: 'goal-buttons' }, back, submit));
       editor.onsubmit = (event) => {
@@ -137,9 +148,10 @@ export function goalView({ api, initial, alive, time, openTask, errorText, onUna
       (cancel ? back : text).focus();
     }
     for (const action of goalActions(goal)) {
-      const primary = ['resume', 'answer', 'retry'].includes(action);
+      const primary = ['start', 'resume', 'answer', 'retry'].includes(action);
+      const caption = action === 'cancel' && goal.status === 'proposed' ? t("驳回") : buttons()[action];
       controls.append(h('button', { type: 'button', class: `btn small${primary ? ' primary' : ''}`,
-        onclick: () => select(action) }, buttons()[action]));
+        onclick: () => select(action) }, caption));
     }
     return [controls, editor];
   }
@@ -162,16 +174,19 @@ export function goalView({ api, initial, alive, time, openTask, errorText, onUna
       if (details.open) expanded.add(goal.id); else expanded.delete(goal.id);
     });
     const text = goal.result || goal.progress.at(-1);
+    const queued = ['proposed', 'open'].includes(goal.status);
     return h('article', { class: 'goal-card', 'data-goal': goal.id, 'data-revision': goal.revision, 'data-sync-error': goal.syncError ?? '' },
       h('div', { class: 'goal-meta' }, h('span', { class: 'mono' }, goal.id), h('span', { class: 'goal-label' }, label(goal)),
         h('time', { class: 'muted num', datetime: new Date(goal.updatedAt).toISOString() }, time(goal.updatedAt))),
       h('h3', {}, goal.title),
+      goal.rationale ? h('p', { class: 'muted' }, goal.rationale) : null,
       goal.syncError ? h('p', { class: 'goal-warning' }, explain(goal.syncError)) : null,
       goal.question || goal.reason ? h('p', { class: 'goal-warning' }, goal.question || goal.reason) : null,
       text ? h('p', { class: 'goal-summary' }, text.length > 300 ? text.slice(0, 300) + '…' : text) : null,
       goal.next ? h('p', { class: 'goal-next' }, h('strong', {}, t("下一步")), ' ', goal.next) : null,
-      h('div', { class: 'goal-budget' }, h('progress', { value: goal.turns, max: goal.until,
-        'aria-label': t("已用轮数") }), t("已用 {0} / {1} 轮", goal.turns, goal.until)),
+      queued ? h('div', { class: 'goal-budget' }, t("每批上限 {0} 轮", goal.batch ?? goal.until))
+        : h('div', { class: 'goal-budget' }, h('progress', { value: goal.turns, max: goal.until,
+          'aria-label': t("已用轮数") }), t("已用 {0} / {1} 轮", goal.turns, goal.until)),
       details,
       draft ? h('details', { class: 'goal-warning', open: true },
         h('summary', {}, t("目标已更新，之前的草稿未发送")), h('p', {}, draft),
@@ -197,10 +212,15 @@ export function goalView({ api, initial, alive, time, openTask, errorText, onUna
       }
     }
     count.textContent = t("{0} 个目标", data.goals.length);
-    const lanes = [['active', t("推进中"), t("暂无正在推进的目标")], ['attention', t("待处理"), t("暂无需要你处理的目标")],
-      ['finished', t("已结束"), t("完成或取消的目标会显示在这里")]];
+    const lanes = [
+      ['backlog', t("待办"), t("暂无待办或建议目标")],
+      ['active', t("推进中"), t("暂无正在推进的目标")],
+      ['attention', t("待处理"), t("暂无需要你处理的目标")],
+      ['finished', t("已结束"), t("完成或取消的目标会显示在这里")],
+    ];
     board.replaceChildren(...lanes.map(([key, title, empty]) => {
       const goals = data.goals.filter((goal) => goalLane(goal) === key);
+      if (key === 'backlog') goals.sort((a, b) => Number(b.status === 'proposed') - Number(a.status === 'proposed'));
       return h('section', { class: `goal-lane goal-${key}` },
         h('h2', {}, h('span', { class: 'goal-dot' }), title, h('span', { class: 'num' }, goals.length)),
         goals.length ? goals.map((goal) => editing.get(goal.id) ?? card(goal)) : h('p', { class: 'goal-empty muted' }, empty));

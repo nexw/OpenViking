@@ -2386,31 +2386,38 @@ export class ActionService {
     throw blocked('invalid_input', `unsupported action "${action}" for task`);
   }
 
-  // Private goals are restricted to direct-chat (p2p) messages from
-  // the authenticated owner. Never expose or mutate them from group chats,
-  // timers, bots, or workers.
-  ownerDirectGoalDecision(input, caller) {
+  // Private goals belong to the owner's direct chat (p2p). A pending review
+  // timer may only inspect the board (list/get) and file unstarted proposals
+  // (propose); it can never start, approve, edit, or modify goals.
+  ownerGoalDecision(input, caller, { allowTimer = false } = {}) {
     const { row, check } = this.ownerOrTimerDecision(input, caller);
     if (check) {
-      throw blocked('owner_required', `Goals require a direct message from the owner, not a timer reminder. ${NO_ACTION}`);
+      if (!allowTimer) {
+        throw blocked('owner_required', `This goal action requires a direct message from the owner, not a timer reminder. ${NO_ACTION}`);
+      }
+      return { row, timer: check };
     }
     const event = normalizeEvent(JSON.parse(row.event_json));
     if (event.chatType !== 'p2p') {
       throw blocked('owner_required', `Goals are private and can only be viewed or managed in the owner's direct chat (p2p). ${NO_ACTION}`);
     }
-    return { row, event };
+    return { row, event, timer: null };
   }
 
   async goalAction(input, caller) {
     if (!this.goals) throw blocked('unsupported', `Goals are not enabled on this instance. ${NO_ACTION}`);
-    const { row } = this.ownerDirectGoalDecision(input, caller);
+    const { action } = input;
+    const { row, timer } = this.ownerGoalDecision(input, caller, { allowTimer: ['list', 'get', 'propose'].includes(action) });
     const compact = (goal) => ({
-      id: goal.id, revision: goal.revision, status: goal.status, turns: goal.turns, until: goal.until, batch: goal.batch,
-      title: goal.title, objective: goal.objective, question: goal.question || null, reason: goal.reason || null,
+      id: goal.id, revision: goal.revision, status: goal.status, source: goal.source ?? 'owner',
+      turns: goal.turns, until: goal.until, batch: goal.batch,
+      title: goal.title, objective: goal.objective, rationale: goal.rationale || null,
+      question: goal.question || null, reason: goal.reason || null,
       next: goal.next || null, progress: goal.progress, result: goal.result || null,
       uri: goal.uri, syncError: goal.syncError, pending: goal.pending,
     });
     const summary = (goal) => `${goal.id} [${goal.syncError ? `sync_error=${goal.syncError}` : goal.status} rev=${goal.revision} ${goal.turns}/${goal.until}] ${goal.title}`
+      + (goal.rationale ? ` | rationale: ${goal.rationale}` : '')
       + (goal.question ? ` | question: ${goal.question}` : '')
       + (goal.reason ? ` | reason: ${goal.reason}` : '')
       + (goal.next ? ` | next: ${goal.next}` : '');
@@ -2424,11 +2431,10 @@ export class ActionService {
         worker_unavailable: 'No worker runtime is available right now. Tell the owner to check /worker settings.',
         goal_storage: 'OpenViking storage or sync is currently blocked. Tell the owner to check OpenViking connectivity or run /goal retry.',
         goal_identity: 'OpenViking identity or instance ID configuration is invalid for goals. Tell the owner to check instance settings.',
-        invalid_goal: 'Invalid goal parameters (objective/text up to 3000 chars, rounds 1-50; edit requires objective or rounds).',
+        invalid_goal: 'Invalid goal parameters (objective/text up to 3000 chars, rationale up to 600 chars, rounds 1-50; edit requires objective or rounds).',
       };
       return blocked(error.code, `${notes[error.code] ?? error.code} ${NO_ACTION}`);
     };
-    const { action } = input;
     if (action === 'list') {
       const goals = this.goals.list().slice(0, 20).map(compact);
       return {
@@ -2454,17 +2460,44 @@ export class ActionService {
             data: { goal, duplicate: true },
           };
         }
-        const created = compact(await this.goals.create(input.objective, input.rounds, { originEvent }));
+        const initialStatus = input.status ?? 'active';
+        const created = compact(await this.goals.create(input.objective, input.rounds, {
+          originEvent, status: initialStatus, source: 'owner', rationale: input.rationale ?? '',
+        }));
+        const guidance = initialStatus === 'open'
+          ? `Added ${summary(created)} to the backlog (not started). Reply to the owner confirming it is saved and can be started with /goal start ${created.id}, the Console, or by telling you to start it.`
+          : `Created ${summary(created)}. Reply to the owner confirming the objective, turn budget (${created.until} turns) and that they can inspect or control it with /goal ${created.id} or the Console.`;
+        return { text: guidance, data: { goal: created } };
+      }
+      if (action === 'propose') {
+        const originEvent = timer ? `timer:${timer.occurrenceId}` : `${row.connector_instance}:${row.event_id}`;
+        const existingList = this.goals.listByOriginEvent(originEvent);
+        const norm = (value) => Array.from(String(value ?? '').trim().replace(/\s+/g, ' ')).slice(0, 100).join('').toLowerCase();
+        const wanted = norm(input.objective);
+        const dup = existingList.find((item) => norm(item.title) === wanted);
+        if (dup) {
+          const goal = compact(dup);
+          return {
+            text: `Already proposed ${summary(goal)} in this turn. Present it to the owner for review.`,
+            data: { goal, duplicate: true },
+          };
+        }
+        if (timer && existingList.length >= 5) {
+          throw blocked('goal_proposal_limit', `At most 5 candidate goals may be proposed in one review reminder. Summarize the existing proposals for the owner instead. ${NO_ACTION}`);
+        }
+        const proposed = compact(await this.goals.create(input.objective, input.rounds, {
+          originEvent, status: 'proposed', source: timer ? 'review' : 'owner', rationale: input.rationale ?? '',
+        }));
         return {
-          text: `Created ${summary(created)}. Reply to the owner confirming the objective, turn budget (${created.until} turns) and that they can inspect or control it with /goal ${created.id} or the Console.`,
-          data: { goal: created },
+          text: `Proposed ${summary(proposed)} (not started; awaiting owner approval). Present the proposal to the owner so they can start, approve into backlog, or dismiss it.`,
+          data: { goal: proposed },
         };
       }
       const payload = {
         action, id: input.goal_id, revision: input.revision,
         ...(action === 'edit' && input.objective !== undefined ? { text: input.objective } : {}),
-        ...(['answer', 'resume'].includes(action) && input.text !== undefined ? { text: input.text } : {}),
-        ...(['edit', 'answer', 'resume'].includes(action) && input.rounds !== undefined ? { limit: input.rounds } : {}),
+        ...(['start', 'answer', 'resume'].includes(action) && input.text !== undefined ? { text: input.text } : {}),
+        ...(['start', 'edit', 'answer', 'resume'].includes(action) && input.rounds !== undefined ? { limit: input.rounds } : {}),
       };
       const updated = compact(await this.goals.apply(payload));
       return {

@@ -1,6 +1,8 @@
 // English messages keyed by their Chinese source. {0}, {1}, … are positional values.
 export default {
   "目标": "Goals",
+  "待确认建议": "Proposed",
+  "待办": "Backlog",
   "同步受阻": "Sync blocked",
   "正在同步": "Syncing",
   "等待答复": "Awaiting your answer",
@@ -14,6 +16,14 @@ export default {
   "当前状态不支持此操作，请刷新后重试。": "This action is unavailable in the current state. Refresh and try again.",
   "当前 Worker 不可用，请检查实例设置。": "The worker is unavailable. Check instance settings.",
   "未收到操作结果。请先刷新确认，避免重复创建。": "No response received. Refresh to check the result before trying again.",
+  "开始推进": "Start",
+  "收入待办": "Keep in backlog",
+  "加入待办": "Add to backlog",
+  "驳回": "Dismiss",
+  "确认驳回": "Confirm dismiss",
+  "驳回后此建议将移入已结束，不再推进。": "Dismissing moves this proposal to finished without starting work.",
+  "每批上限 {0} 轮": "Up to {0} turns per batch",
+  "暂无待办或建议目标": "No backlog or proposed goals",
   "暂停": "Pause",
   "继续推进": "Resume",
   "答复并继续": "Answer and resume",

@@ -12,9 +12,14 @@ import { OVConnection } from '../../daemon/src/ov-connection.mjs';
 import { startMockEnv, textMessage } from '../../daemon/test/mock-env.mjs';
 import { fakeOV } from '../../daemon/test/ov-server-fixture.mjs';
 
-test('goal lanes and controls distinguish questions, pauses, conflicts and terminal goals', () => {
+test('goal lanes and controls distinguish backlog, questions, pauses, conflicts and terminal goals', () => {
+  assert.equal(goalLane({ status: 'proposed' }), 'backlog');
+  assert.equal(goalLane({ status: 'open' }), 'backlog');
+  assert.equal(goalLane({ status: 'open', syncError: 'goal_storage' }), 'attention');
   assert.equal(goalLane({ status: 'active' }), 'active');
   assert.equal(goalLane({ status: 'active', syncError: 'goal_conflict' }), 'attention');
+  assert.deepEqual(goalActions({ status: 'proposed' }), ['start', 'approve', 'cancel']);
+  assert.deepEqual(goalActions({ status: 'open' }), ['start', 'cancel']);
   assert.deepEqual(goalActions({ status: 'needs_user' }), ['answer', 'cancel']);
   assert.deepEqual(goalActions({ status: 'paused' }), ['resume', 'cancel']);
   assert.deepEqual(goalActions({ status: 'blocked' }), ['resume', 'cancel']);
@@ -102,4 +107,12 @@ test('owner chat → automatic steps → authenticated console answer → same O
   send('cancel', '/goal cancel t2');
   await mock.waitFor(() => mock.daemon.goals.current('t2').status === 'cancelled');
   assert.equal((await api.goals()).goals.find(({ id }) => id === 't2').status, 'cancelled');
+  const backlog = await api.changeGoal({ action: 'create', status: 'open', text: '先放进待办池，等主人启动', limit: 2 });
+  assert.equal(backlog.goal.id, 't3');
+  assert.equal(backlog.goal.status, 'open');
+  await mock.waitFor(() => !mock.daemon.goals.list().find(({ id }) => id === 't3').pending);
+  assert.equal(mock.daemon.goals.current('t3').status, 'open');
+  const started = await api.changeGoal({ action: 'start', id: 't3', revision: backlog.goal.revision, limit: 1 });
+  assert.equal(started.goal.status, 'active');
+  await mock.waitFor(() => mock.daemon.goals.current('t3').status === 'paused', 20_000);
 });

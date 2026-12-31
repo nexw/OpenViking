@@ -7,6 +7,8 @@ import { fold, kanbanPath, publishKanban, taskMarkdown, verifyKanban } from './o
 
 const DEFAULT_TURNS = 5;
 const TERMINAL = new Set(['done', 'cancelled']);
+const BACKLOG = new Set(['proposed', 'open']);
+const INITIAL_STATES = new Set(['active', 'open', 'proposed']);
 const TX = `
   CREATE TABLE IF NOT EXISTS ov_goals (
     task_id TEXT PRIMARY KEY, namespace TEXT NOT NULL, document TEXT NOT NULL,
@@ -82,11 +84,23 @@ export class GoalBoard {
     return row ? this.view(row) : null;
   }
 
+  listByOriginEvent(originEvent) {
+    if (!originEvent) return [];
+    return this.db.prepare('SELECT * FROM ov_goals WHERE origin_event = ? ORDER BY rowid ASC').all(originEvent).map((row) => this.view(row));
+  }
+
   // Concise owner-only p2p hint so the Router can connect natural-language
-  // answers, pauses, resumes or edits to the exact goal and revision.
+  // answers, starts, approvals, pauses, resumes or edits to the exact goal and revision.
   hintFor(event, { owner = false } = {}) {
     if (!owner || event?.chatType !== 'p2p') return '';
-    const open = this.list().filter((goal) => !TERMINAL.has(goal.status) || goal.syncError).slice(0, 5);
+    const rank = (goal) => (goal.syncError || goal.status === 'needs_user' ? 0
+      : goal.status === 'active' ? 1
+        : ['paused', 'blocked'].includes(goal.status) ? 2
+          : goal.status === 'proposed' ? 3 : 4);
+    const open = this.list()
+      .filter((goal) => !TERMINAL.has(goal.status) || goal.syncError)
+      .sort((a, b) => rank(a) - rank(b))
+      .slice(0, 8);
     if (!open.length) return '';
     const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
     const items = open.map((goal) => {
@@ -129,7 +143,8 @@ export class GoalBoard {
     goal.id = id;
     this.db.prepare('INSERT INTO ov_goals(task_id, namespace, document, updated_at_ms, origin_event) VALUES (?, ?, ?, ?, ?)')
       .run(id, this.client.namespace, '{}', this.now(), originEvent);
-    this.save(goal, 'created');
+    const action = goal.status === 'proposed' ? 'proposed' : goal.status === 'open' ? 'backlog' : 'created';
+    this.save(goal, action);
   }
 
   // Save exactly what will be published with the local scheduling decision.
@@ -150,14 +165,18 @@ export class GoalBoard {
     this.wake(goal.id);
   }
 
-  async create(objective, limit, { originEvent = null } = {}) {
+  async create(objective, limit, { originEvent = null, status = 'active', source = 'owner', rationale = '' } = {}) {
     check(typeof objective === 'string' && objective.trim() && objective.length <= 3000);
     const text = clean(objective);
     check(text && text === objective.trim().replaceAll('\r', ''), 'goal_sensitive');
+    check(INITIAL_STATES.has(status));
+    check(rationale === undefined || (typeof rationale === 'string' && rationale.length <= 600));
+    const why = clean(rationale);
+    check(!rationale || why === rationale.trim().replaceAll('\r', ''), 'goal_sensitive');
     const until = turnBudget(limit);
     check(typeof this.instanceId === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(this.instanceId), 'goal_identity', 409);
-    const { runtime, problem } = await this.resolveWorker();
-    check(!problem && runtime, 'worker_unavailable', 409);
+    const resolved = await this.resolveWorker();
+    if (status === 'active') check(!resolved.problem && resolved.runtime, 'worker_unavailable', 409);
     if (!this.client.namespace) {
       try { await this.client.check(); } catch { throw new GoalError('goal_storage', 503); }
     }
@@ -165,29 +184,31 @@ export class GoalBoard {
     const name = `${when(this.now())}-${randomBytes(6).toString('hex')}`;
     const goal = {
       name, instance: this.instanceId, title: Array.from(line(text)).slice(0, 100).join(''), objective: text,
-      status: 'active', turns: 0, until, batch: until, revision: 0, log: [], progress: [], decisions: [],
+      status, source: source === 'review' ? 'review' : 'owner', ...(why ? { rationale: why } : {}),
+      turns: 0, until, batch: until, revision: 0, log: [], progress: [], decisions: [],
       question: '', reason: '', next: '', result: '', createdAt: this.now(),
     };
     kanbanPath(this.instanceId, name);
     const task = this.tasks.create({
       rows: [{ source: 'ov-kanban', connector_instance: 'ov-kanban', scope_key: name, event_id: name, seq: null }],
-      title: goal.title, requester: 'owner', reportToOwner: true, runtime, goal, goalOriginEvent: originEvent,
+      title: goal.title, requester: 'owner', reportToOwner: true, runtime: resolved.problem ? null : resolved.runtime, goal, goalOriginEvent: originEvent,
     });
     return this.view(this.row(task.id));
   }
 
   async apply(input) {
     check(input && typeof input === 'object' && !Array.isArray(input));
-    const { action, id, text, limit, revision } = input;
+    const { action, id, text, limit, revision, status, rationale } = input;
     const fields = {
-      create: ['text', 'limit'], edit: ['id', 'revision', 'text', 'limit'],
+      create: ['text', 'limit', 'status', 'rationale'], edit: ['id', 'revision', 'text', 'limit'],
+      approve: ['id', 'revision'], start: ['id', 'revision', 'text', 'limit'],
       pause: ['id', 'revision'], cancel: ['id', 'revision'],
       resume: ['id', 'revision', 'text', 'limit'], answer: ['id', 'revision', 'text', 'limit'],
       retry: ['id', 'revision'],
     };
     check(typeof action === 'string' && Object.hasOwn(fields, action)
       && Object.keys(input).every((key) => key === 'action' || fields[action].includes(key)));
-    if (action === 'create') return this.create(text, limit);
+    if (action === 'create') return this.create(text, limit, { status: status ?? 'active', rationale });
     check(typeof id === 'string' && /^t\d{1,6}$/.test(id));
     const goal = this.current(id);
     check(revision === undefined || revision === goal.revision, 'goal_stale', 409);
@@ -197,6 +218,11 @@ export class GoalBoard {
       this.wake(id);
     } else if (action === 'pause' || action === 'cancel') {
       this.interrupt(goal, action);
+    } else if (action === 'approve') {
+      check(goal.status === 'proposed', 'goal_state', 409);
+      check(!this.row(id).sync_error, 'goal_storage', 409);
+      goal.status = 'open';
+      this.tasks.transaction(() => this.save(goal, 'approve'));
     } else if (action === 'edit') {
       check(!TERMINAL.has(goal.status), 'goal_state', 409);
       check(!this.row(id).sync_error, 'goal_storage', 409);
@@ -225,22 +251,33 @@ export class GoalBoard {
         this.save(goal, 'edit', replaced);
       });
     } else {
-      check(action === 'answer' ? goal.status === 'needs_user' : ['paused', 'blocked'].includes(goal.status), 'goal_state', 409);
+      check(action === 'answer' ? goal.status === 'needs_user'
+        : action === 'start' ? BACKLOG.has(goal.status)
+          : ['paused', 'blocked'].includes(goal.status), 'goal_state', 409);
       check(text === undefined || (typeof text === 'string' && text.length <= 3000));
       const answer = clean(text);
       check(!text || answer === text.trim().replaceAll('\r', ''), 'goal_sensitive');
       check(action !== 'answer' || answer);
       check(!this.row(id).sync_error, 'goal_storage', 409);
+      let runtimeToBind = null;
+      if (action === 'start' && !this.tasks.get(id)?.runtime) {
+        const resolved = await this.resolveWorker();
+        check(!resolved.problem && resolved.runtime, 'worker_unavailable', 409);
+        runtimeToBind = resolved.runtime;
+      }
       const previous = [goal.reason, goal.question];
       const context = goal.question || (goal.status === 'blocked' ? goal.reason : '');
       if (answer || context) {
-        goal.decisions.push(`${when(this.now())} ${context ? line(context) + ' → ' : ''}${line(answer) || '/goal resume'}`);
+        goal.decisions.push(`${when(this.now())} ${context ? line(context) + ' → ' : ''}${line(answer) || `/goal ${action}`}`);
       }
       goal.status = 'active';
       goal.question = goal.reason = '';
       goal.batch = turnBudget(limit ?? goal.batch);
       goal.until = goal.turns + goal.batch;
-      this.tasks.transaction(() => this.save(goal, action, previous));
+      this.tasks.transaction(() => {
+        if (runtimeToBind) this.db.prepare('UPDATE tasks SET runtime = ? WHERE id = ?').run(runtimeToBind, id);
+        this.save(goal, action, previous);
+      });
     }
     return this.view(this.row(id));
   }
@@ -460,13 +497,15 @@ export class GoalBoard {
   stop() { this.stopped = true; }
 }
 
-const LABELS = { active: '推进中', paused: '已暂停', needs_user: '等待答复', blocked: '受阻', done: '已完成', cancelled: '已取消' };
+const LABELS = { proposed: '待确认建议', open: '待办', active: '推进中', paused: '已暂停', needs_user: '等待答复', blocked: '受阻', done: '已完成', cancelled: '已取消' };
 const HELP = [
-  '/goal add [--rounds 5] <目标和验收条件>  创建并自动推进，每批 1–50 轮',
+  '/goal add [--rounds 5] <目标和验收条件>  创建并立即推进，每批 1–50 轮',
+  '/goal todo [--rounds 5] <目标和验收条件>  收入待办池，稍后启动',
   '/goal  查看列表，/goal t1 查看详情',
+  '/goal start t1 [--rounds 5] [说明]  启动待办或建议，/goal approve t1  收入待办',
   '/goal pause t1  暂停，/goal resume t1 [补充说明]  恢复',
   '/goal answer t1 <答复>  回答后继续',
-  '/goal retry t1  重试同步，/goal cancel t1  取消',
+  '/goal retry t1  重试同步，/goal cancel t1  取消或驳回',
 ].join('\n');
 
 function heading(goal) {
@@ -481,12 +520,15 @@ export function goalText(goal) {
     goal_storage: '暂时无法同步到 OpenViking。',
   }[goal.syncError];
   const command = problem ? `${problem} 处理后执行 /goal retry ${goal.id}`
-    : goal.status === 'needs_user' ? `/goal answer ${goal.id} <答复>`
-      : ['blocked', 'paused'].includes(goal.status) ? `/goal resume ${goal.id} [补充说明]`
-        : goal.status === 'active' ? `/goal pause ${goal.id}` : '';
+    : goal.status === 'proposed' ? `/goal start ${goal.id} 开始推进 · /goal approve ${goal.id} 收入待办 · /goal cancel ${goal.id} 驳回`
+      : goal.status === 'open' ? `/goal start ${goal.id} [补充说明]`
+        : goal.status === 'needs_user' ? `/goal answer ${goal.id} <答复>`
+          : ['blocked', 'paused'].includes(goal.status) ? `/goal resume ${goal.id} [补充说明]`
+            : goal.status === 'active' ? `/goal pause ${goal.id}` : '';
   // Keep the question, action and OV address visible even for a long draft.
   const detail = [
     goal.question || goal.reason || goal.result,
+    goal.rationale ? `背景：${goal.rationale}` : '',
     goal.next ? `下一步：${goal.next}` : '',
     goal.progress.length ? `最近进展：${goal.progress.at(-1)}` : '',
     goal.objective !== goal.title ? goal.objective : '',
@@ -512,10 +554,11 @@ export async function executeGoalCommand({ arg }, { board, owner, event }) {
     return row ? { ok: true, text: goalText(board.view(row)) } : { ok: false, text: '找不到这个目标。' };
   }
   const add = /^(?:add|create)\s+([\s\S]+)$/i.exec(arg);
-  const command = /^(pause|resume|answer|retry|cancel)\s+(t\d{1,6})(?:\s+([\s\S]+))?$/i.exec(arg);
-  if (!add && !command) return { ok: false, text: HELP };
-  const action = add ? { action: 'create' } : { action: command[1].toLowerCase(), id: command[2].toLowerCase() };
-  const value = add ? add[1] : command[3];
+  const todo = /^(?:todo|backlog)\s+([\s\S]+)$/i.exec(arg);
+  const command = /^(approve|start|pause|resume|answer|retry|cancel)\s+(t\d{1,6})(?:\s+([\s\S]+))?$/i.exec(arg);
+  if (!add && !todo && !command) return { ok: false, text: HELP };
+  const action = add ? { action: 'create' } : todo ? { action: 'create', status: 'open' } : { action: command[1].toLowerCase(), id: command[2].toLowerCase() };
+  const value = add ? add[1] : todo ? todo[1] : command[3];
   if (value) {
     const rounds = /^--rounds\s+(\d{1,2})(?:\s+([\s\S]+))?$/.exec(value);
     if (value.startsWith('--rounds') && !rounds) return { ok: false, text: HELP };

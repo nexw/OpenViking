@@ -14,6 +14,8 @@ import { MessageInbox } from '../src/inbox.mjs';
 import { Store } from '../src/store.mjs';
 import { executeTasksCommand } from '../src/task-commands.mjs';
 import { TaskManager } from '../src/tasks.mjs';
+import { eventMessage } from '../src/connectors/protocol.mjs';
+import { normalizeEvent } from '../src/event.mjs';
 import { fakeConnectors } from './action-fixture.mjs';
 import { chatEvent } from './event-fixture.mjs';
 
@@ -71,8 +73,10 @@ function setup(t, { slots = 1 } = {}) {
   };
   let currentInput = null;
   const owner = { id: 'ou_owner12345678', target: { user_id: 'ou_owner12345678' } };
+  const occurrences = new Map();
+  const timers = { getOccurrenceCheck: (id) => occurrences.get(id) ?? null };
   const service = new ActionService({
-    config, store, connectors: fakeConnectors({ owners: { lark: owner } }), logger, ovClient: client,
+    config, store, connectors: fakeConnectors({ owners: { lark: owner } }), timers, logger, ovClient: client,
     hasTurnInput: (seq) => seq === currentInput,
   });
   let tasks, board;
@@ -115,8 +119,21 @@ function setup(t, { slots = 1 } = {}) {
     currentInput = row.seq;
     return { ...row, event_id: ev.eventId };
   };
+  const timerEvent = (occurrenceId = 'tm_review:1') => {
+    const eventId = `timer:${occurrenceId}`;
+    occurrences.set(occurrenceId, { status: 'pending', eventId, attempt: 0 });
+    const ev = normalizeEvent(eventMessage('timer', {
+      instance: 'timer', id: eventId, kind: 'reminder.due', occurred_at: Date.now(),
+      subject: { type: 'timer', id: occurrenceId },
+      content: { title: 'Weekly mission review', text: 'Weekly mission review' },
+      data: { timer: { occurrence_id: occurrenceId } },
+    }));
+    const row = store.ingest(ev).inbound;
+    currentInput = row.seq;
+    return { ...row, event_id: ev.eventId };
+  };
   const routerGoal = (input) => service.call('goal', input, { authority: 'router' });
-  return { get board() { return board; }, get tasks() { return tasks; }, store, service, client, db, turns, notices, command, report, finish, boot, add, inbound, routerGoal, owner };
+  return { get board() { return board; }, get tasks() { return tasks; }, store, service, client, db, turns, notices, command, report, finish, boot, add, inbound, timerEvent, routerGoal, owner };
 }
 
 test('owner starts a private OV Kanban goal, keeps its worker and closes only with evidence', async (t) => {
@@ -624,4 +641,66 @@ test('Router goal tool enforces owner p2p authority, deduplicates create, suppor
   await assert.rejects(s.routerGoal({
     action: 'edit', goal_id: 't1', revision: cancelled.data.goal.revision, rounds: 2, decision_id: p2pCancel.event_id,
   }), { code: 'goal_state' });
+});
+
+test('backlog (open/proposed) syncs to OV without starting workers, allows review timer proposals only, and starts on owner approval', async (t) => {
+  const s = setup(t);
+  const todo = await s.command('/goal todo --rounds 4 补齐导入模块回归测试');
+  assert.equal(todo.ok, true);
+  assert.match(todo.text, /待办.*0\/4/);
+  await settle();
+  assert.equal(s.turns.length, 0);
+  const t1 = s.board.view(s.board.row('t1'));
+  assert.equal(t1.status, 'open');
+  assert.equal(fs.existsSync(s.tasks.get('t1').workdir), false);
+  assert.match(s.client.files.get(t1.uri).content, /status: open\nowner:\n/);
+  assert.match(s.client.files.get(t1.uri).content, /ovsa_state: open/);
+
+  const timer = s.timerEvent('tm_weekly:1');
+  const listed = await s.routerGoal({ action: 'list', decision_id: timer.event_id });
+  assert.equal(listed.data.goals.length, 1);
+  assert.equal((await s.routerGoal({ action: 'get', goal_id: 't1', decision_id: timer.event_id })).data.goal.status, 'open');
+  await assert.rejects(s.routerGoal({ action: 'create', objective: 'unauthorized timer run', decision_id: timer.event_id }), { code: 'owner_required' });
+  await assert.rejects(s.routerGoal({ action: 'start', goal_id: 't1', revision: t1.revision, decision_id: timer.event_id }), { code: 'owner_required' });
+  await assert.rejects(s.routerGoal({ action: 'cancel', goal_id: 't1', revision: t1.revision, decision_id: timer.event_id }), { code: 'owner_required' });
+
+  const prop = await s.routerGoal({
+    action: 'propose', objective: '整理本周知识库缺口并补齐 3 篇核心文档', rounds: 3,
+    rationale: '对齐 SOUL.md 的知识沉淀愿景', decision_id: timer.event_id,
+  });
+  assert.equal(prop.data.goal.id, 't2');
+  assert.equal(prop.data.goal.status, 'proposed');
+  assert.equal(prop.data.goal.source, 'review');
+  assert.equal(prop.data.goal.rationale, '对齐 SOUL.md 的知识沉淀愿景');
+  await settle();
+  assert.equal(s.turns.length, 0);
+  assert.match(s.client.files.get(prop.data.goal.uri).content, /status: open\nowner:\n/);
+  assert.match(s.client.files.get(prop.data.goal.uri).content, /ovsa_state: proposed/);
+  assert.match(s.client.files.get(prop.data.goal.uri).content, /Rationale: 对齐 SOUL\.md 的知识沉淀愿景/);
+  const dupProp = await s.routerGoal({ action: 'propose', objective: '整理本周知识库缺口并补齐 3 篇核心文档', decision_id: timer.event_id });
+  assert.equal(dupProp.data.duplicate, true);
+  assert.equal(dupProp.data.goal.id, 't2');
+  await assert.rejects(s.routerGoal({ action: 'approve', goal_id: 't2', revision: prop.data.goal.revision, decision_id: timer.event_id }), { code: 'owner_required' });
+
+  const p2p = s.inbound({ eventId: 'ev-p2p-backlog', messageId: 'om-p2p-backlog', text: '把 t2 收入待办，先把 t1 开始跑起来' });
+  assert.match(s.board.hintFor({ chatType: 'p2p' }, { owner: true }), /t2 \[proposed rev=1 0\/3\].*t1 \[open rev=1 0\/4\]/);
+  const approved = await s.routerGoal({ action: 'approve', goal_id: 't2', revision: prop.data.goal.revision, decision_id: p2p.event_id });
+  assert.equal(approved.data.goal.status, 'open');
+  assert.equal(s.turns.length, 0);
+
+  const started = await s.routerGoal({ action: 'start', goal_id: 't1', revision: t1.revision, text: '先从 UTF-8 用例开始', rounds: 2, decision_id: p2p.event_id });
+  assert.equal(started.data.goal.status, 'active');
+  assert.equal(started.data.goal.until, 2);
+  await settle();
+  assert.equal(s.turns.length, 1);
+  assert.equal(fs.existsSync(s.tasks.get('t1').workdir), true);
+  assert.match(s.turns[0].prompt, /先从 UTF-8 用例开始/);
+
+  const saved = await s.routerGoal({ action: 'create', status: 'open', objective: '之后再做的重构', decision_id: p2p.event_id });
+  assert.equal(saved.data.goal.status, 'open');
+  await settle();
+  assert.equal(s.turns.length, 1);
+  assert.equal((await s.command('/goal start t2')).ok, true);
+  await settle();
+  assert.equal(s.board.current('t2').status, 'active');
 });

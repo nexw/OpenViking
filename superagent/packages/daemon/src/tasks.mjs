@@ -929,7 +929,7 @@ export class TaskManager {
     const id = this.nextId();
     const time = this.now();
     const workdir = path.join(this.config.workspace, 'tasks', id);
-    fs.mkdirSync(workdir, { recursive: true });
+    if (!goal || goal.status === 'active') fs.mkdirSync(workdir, { recursive: true });
     // A task asked onto a runtime starts there, whatever workers run on now.
     if (askedRuntime) runtime = askedRuntime;
     // An asked model is one of the runtime it was checked against.
@@ -1732,6 +1732,7 @@ export class TaskManager {
         this.pump();
         return;
       }
+      fs.mkdirSync(task.workdir, { recursive: true });
     }
     task = this.leaveUnavailable(task);
     task = this.refreshProfile(task);
