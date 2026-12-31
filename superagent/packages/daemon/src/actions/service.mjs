@@ -2386,14 +2386,19 @@ export class ActionService {
     throw blocked('invalid_input', `unsupported action "${action}" for task`);
   }
 
-  // Private goals belong to the owner's direct chat (p2p). A pending review
-  // timer may only inspect the board (list/get) and file unstarted proposals
-  // (propose); it can never start, approve, edit, or modify goals.
+  // Private goals belong to the owner's direct chat (p2p). Only a trusted
+  // timer occurrence explicitly configured with purpose="goal_review" and
+  // delivery.mode="owner" may inspect the board (list/get) and file unstarted
+  // proposals (propose); ordinary or chat-delivery timers are refused by default.
   ownerGoalDecision(input, caller, { allowTimer = false } = {}) {
     const { row, check } = this.ownerOrTimerDecision(input, caller);
     if (check) {
-      if (!allowTimer) {
-        throw blocked('owner_required', `This goal action requires a direct message from the owner, not a timer reminder. ${NO_ACTION}`);
+      const timerMeta = check.event?.data?.timer;
+      const isGoalReview = timerMeta?.purpose === 'goal_review' && timerMeta?.delivery?.mode === 'owner';
+      if (!allowTimer || !isGoalReview) {
+        throw blocked('owner_required', !allowTimer
+          ? `This goal action requires a direct message from the owner, not a timer reminder. ${NO_ACTION}`
+          : `Only an owner-configured goal_review timer delivering to the owner may list or propose goals. ${NO_ACTION}`);
       }
       return { row, timer: check };
     }
@@ -2409,18 +2414,40 @@ export class ActionService {
     const { action } = input;
     const { row, timer } = this.ownerGoalDecision(input, caller, { allowTimer: ['list', 'get', 'propose'].includes(action) });
     const compact = (goal) => ({
-      id: goal.id, revision: goal.revision, status: goal.status, source: goal.source ?? 'owner',
+      id: goal.id, revision: goal.revision, criteriaVersion: goal.criteriaVersion ?? 1,
+      status: goal.status, source: goal.source ?? 'owner',
       turns: goal.turns, until: goal.until, batch: goal.batch,
       title: goal.title, objective: goal.objective, rationale: goal.rationale || null,
       question: goal.question || null, reason: goal.reason || null,
-      next: goal.next || null, progress: goal.progress, result: goal.result || null,
+      next: goal.next || null, progress: goal.progress, decisions: goal.decisions ?? [],
+      artifacts: goal.artifacts ?? [], result: goal.result || null,
       uri: goal.uri, syncError: goal.syncError, pending: goal.pending,
     });
     const summary = (goal) => `${goal.id} [${goal.syncError ? `sync_error=${goal.syncError}` : goal.status} rev=${goal.revision} ${goal.turns}/${goal.until}] ${goal.title}`
       + (goal.rationale ? ` | rationale: ${goal.rationale}` : '')
       + (goal.question ? ` | question: ${goal.question}` : '')
       + (goal.reason ? ` | reason: ${goal.reason}` : '')
-      + (goal.next ? ` | next: ${goal.next}` : '');
+      + (goal.next ? ` | next: ${goal.next}` : '')
+      + (goal.progress?.length ? ` | latest: ${goal.progress.at(-1)}` : '');
+    const detailText = (goal) => {
+      const sections = [
+        `${goal.id} [${goal.syncError ? `sync_error=${goal.syncError}` : goal.status} rev=${goal.revision} criteria_v=${goal.criteriaVersion} ${goal.turns}/${goal.until}]`,
+        `Objective:\n${goal.objective}`,
+        goal.rationale ? `Rationale:\n${goal.rationale}` : '',
+        goal.question ? `Question:\n${goal.question}` : '',
+        goal.reason ? `Reason:\n${goal.reason}` : '',
+        goal.next ? `Next:\n${goal.next}` : '',
+        goal.decisions?.length ? `Decisions:\n${goal.decisions.map((item) => `- ${item}`).join('\n')}` : '',
+        goal.progress?.length ? `Progress:\n${goal.progress.map((item) => `- ${item}`).join('\n')}` : '',
+        goal.artifacts?.length ? `Artifacts:\n${goal.artifacts.map((item) => `- ${item}`).join('\n')}` : '',
+        goal.result ? `Result:\n${goal.result}` : '',
+      ].filter(Boolean).join('\n\n');
+      const limit = 12_000;
+      const body = sections.length > limit
+        ? `${sections.slice(0, limit).toWellFormed()}\n…(truncated; use openviking_read on ${goal.uri} for the full file)`
+        : sections;
+      return `${body}\n\nURI: ${goal.uri}`;
+    };
     const mapGoalError = (error) => {
       if (!(error instanceof GoalError)) throw error;
       const notes = {
@@ -2428,6 +2455,7 @@ export class ActionService {
         goal_stale: 'Goal revision is stale: call goal(action="get") or goal(action="list") to inspect the latest state and revision before retrying.',
         goal_state: 'This action is not valid in the goal\'s current state. Inspect the goal first.',
         goal_sensitive: 'Remove credentials, tokens or control characters from the goal text before submitting.',
+        goal_proposal_limit: 'At most 5 candidate goals may be proposed in one review reminder. Summarize the existing proposals for the owner instead.',
         worker_unavailable: 'No worker runtime is available right now. Tell the owner to check /worker settings.',
         goal_storage: 'OpenViking storage or sync is currently blocked. Tell the owner to check OpenViking connectivity or run /goal retry.',
         goal_identity: 'OpenViking identity or instance ID configuration is invalid for goals. Tell the owner to check instance settings.',
@@ -2446,48 +2474,46 @@ export class ActionService {
       const goalRow = this.goals.row(input.goal_id);
       if (!goalRow) throw mapGoalError(new GoalError('goal_not_found', 404));
       const goal = compact(this.goals.view(goalRow));
-      return { text: `${summary(goal)}\nuri: ${goal.uri}`, data: { goal } };
+      return { text: detailText(goal), data: { goal } };
     }
     caller.trace.invoked = true;
     try {
       if (action === 'create') {
         const originEvent = `${row.connector_instance}:${row.event_id}`;
-        const existing = this.goals.findByOriginEvent(originEvent);
-        if (existing) {
-          const goal = compact(existing);
+        const dedupeKey = `create:${originEvent}`;
+        const initialStatus = input.status ?? 'active';
+        const result = await this.goals.create(input.objective, input.rounds, {
+          originEvent, dedupeKey, status: initialStatus, source: 'owner', rationale: input.rationale ?? '',
+        });
+        const created = compact(result);
+        if (result.duplicate) {
           return {
-            text: `Already created ${summary(goal)} from this message. Confirm the goal to the owner in your reply.`,
-            data: { goal, duplicate: true },
+            text: `Already created ${summary(created)} from this message. Confirm the goal to the owner in your reply.`,
+            data: { goal: created, duplicate: true },
           };
         }
-        const initialStatus = input.status ?? 'active';
-        const created = compact(await this.goals.create(input.objective, input.rounds, {
-          originEvent, status: initialStatus, source: 'owner', rationale: input.rationale ?? '',
-        }));
         const guidance = initialStatus === 'open'
           ? `Added ${summary(created)} to the backlog (not started). Reply to the owner confirming it is saved and can be started with /goal start ${created.id}, the Console, or by telling you to start it.`
           : `Created ${summary(created)}. Reply to the owner confirming the objective, turn budget (${created.until} turns) and that they can inspect or control it with /goal ${created.id} or the Console.`;
         return { text: guidance, data: { goal: created } };
       }
       if (action === 'propose') {
-        const originEvent = timer ? `timer:${timer.occurrenceId}` : `${row.connector_instance}:${row.event_id}`;
-        const existingList = this.goals.listByOriginEvent(originEvent);
-        const norm = (value) => Array.from(String(value ?? '').trim().replace(/\s+/g, ' ')).slice(0, 100).join('').toLowerCase();
-        const wanted = norm(input.objective);
-        const dup = existingList.find((item) => norm(item.title) === wanted);
-        if (dup) {
-          const goal = compact(dup);
+        const sourceRef = timer ? `timer:${timer.occurrenceId}` : `${row.connector_instance}:${row.event_id}`;
+        const normalizedObjective = String(input.objective ?? '').trim().replaceAll('\r', '').replace(/\s+/g, ' ').toLowerCase();
+        const objectiveHash = createHash('sha256').update(normalizedObjective, 'utf8').digest('hex');
+        const dedupeKey = `propose:${sourceRef}:${objectiveHash}`;
+        const originScope = timer ? `propose:${sourceRef}` : null;
+        const result = await this.goals.create(input.objective, input.rounds, {
+          originEvent: sourceRef, dedupeKey, originScope, maxPerScope: timer ? 5 : null,
+          status: 'proposed', source: timer ? 'review' : 'owner', rationale: input.rationale ?? '',
+        });
+        const proposed = compact(result);
+        if (result.duplicate) {
           return {
-            text: `Already proposed ${summary(goal)} in this turn. Present it to the owner for review.`,
-            data: { goal, duplicate: true },
+            text: `Already proposed ${summary(proposed)} in this turn. Present it to the owner for review.`,
+            data: { goal: proposed, duplicate: true },
           };
         }
-        if (timer && existingList.length >= 5) {
-          throw blocked('goal_proposal_limit', `At most 5 candidate goals may be proposed in one review reminder. Summarize the existing proposals for the owner instead. ${NO_ACTION}`);
-        }
-        const proposed = compact(await this.goals.create(input.objective, input.rounds, {
-          originEvent, status: 'proposed', source: timer ? 'review' : 'owner', rationale: input.rationale ?? '',
-        }));
         return {
           text: `Proposed ${summary(proposed)} (not started; awaiting owner approval). Present the proposal to the owner so they can start, approve into backlog, or dismiss it.`,
           data: { goal: proposed },
@@ -2810,12 +2836,21 @@ export class ActionService {
     const { row: request, check } = this.ownerOrTimerDecision(input, caller);
     const delivery = this.normalizeDelivery(input.delivery);
     const decisionId = check?.eventId ?? request.event_id;
+    let purpose = null;
     if (check) {
       const target = check.event.data.timer.delivery;
+      purpose = check.event.data.timer.purpose ?? null;
       if (input.schedule.type !== 'once' || (input.max_runs ?? 1) !== 1 || delivery.mode !== target.mode
-        || delivery.source !== target.source || delivery.chat_id !== target.chat_id) {
+        || delivery.source !== target.source || delivery.chat_id !== target.chat_id
+        || (input.purpose !== undefined && input.purpose !== purpose)) {
         throw blocked('timer_scope', 'A reminder can defer its own work once to the same delivery target.');
       }
+    } else if (input.purpose !== undefined) {
+      if (input.purpose !== 'goal_review') throw blocked('invalid_input', 'purpose must be "goal_review"');
+      if (delivery.mode !== 'owner') throw blocked('invalid_input', 'A goal_review timer must use delivery={mode:"owner"}');
+      const event = normalizeEvent(JSON.parse(request.event_json));
+      if (event.chatType !== 'p2p') throw blocked('owner_required', `A goal_review timer can only be created from the owner's direct chat (p2p). ${NO_ACTION}`);
+      purpose = 'goal_review';
     }
     const existing = check?.event.data.timer.deferred_timer ?? (this.timers.needsRefresh ? null
       : this.timers.findByDecision(request.connector_instance, decisionId));
@@ -2844,6 +2879,7 @@ export class ActionService {
       nextRunAtMs: normalized.nextRunAtMs,
       maxRuns,
       delivery,
+      ...(purpose ? { purpose } : {}),
       createdFromEventId: decisionId,
       createdFromSource: request.connector_instance,
       createdAtMs: nowMs,
@@ -2869,6 +2905,7 @@ export class ActionService {
       schedule: timer.schedule,
       max_runs: timer.maxRuns,
       delivery: timer.delivery,
+      ...(timer.purpose ? { purpose: timer.purpose } : {}),
       run_count: timer.runCount,
       duplicate,
     };
@@ -2893,6 +2930,7 @@ export class ActionService {
       schedule: timer.schedule,
       max_runs: timer.maxRuns,
       delivery: timer.delivery,
+      ...(timer.purpose ? { purpose: timer.purpose } : {}),
       run_count: timer.runCount,
     }));
     if (timers.length === 0) return { text: 'No active timers.', data: { timers } };

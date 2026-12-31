@@ -13,7 +13,7 @@ const TX = `
   CREATE TABLE IF NOT EXISTS ov_goals (
     task_id TEXT PRIMARY KEY, namespace TEXT NOT NULL, document TEXT NOT NULL,
     file_hash TEXT, archive_hash TEXT, sync_error TEXT, notify_pending INTEGER NOT NULL DEFAULT 0,
-    updated_at_ms INTEGER NOT NULL, origin_event TEXT
+    updated_at_ms INTEGER NOT NULL, origin_event TEXT, dedupe_key TEXT, origin_scope TEXT
   );
   CREATE TABLE IF NOT EXISTS ov_goal_writes (
     task_id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL,
@@ -67,6 +67,10 @@ export class GoalBoard {
     this.db.exec(TX);
     const cols = new Set(this.db.prepare('PRAGMA table_info(ov_goals)').all().map(({ name }) => name));
     if (!cols.has('origin_event')) this.db.exec('ALTER TABLE ov_goals ADD COLUMN origin_event TEXT');
+    if (!cols.has('dedupe_key')) this.db.exec('ALTER TABLE ov_goals ADD COLUMN dedupe_key TEXT');
+    if (!cols.has('origin_scope')) this.db.exec('ALTER TABLE ov_goals ADD COLUMN origin_scope TEXT');
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS ov_goals_dedupe ON ov_goals(dedupe_key) WHERE dedupe_key IS NOT NULL');
+    this.db.exec('CREATE INDEX IF NOT EXISTS ov_goals_origin_scope ON ov_goals(origin_scope) WHERE origin_scope IS NOT NULL');
     Object.assign(this, { tasks, client, instanceId, resolveWorker, notify, logger, now });
     tasks.kanban = this;
     this.running = new Map();
@@ -78,15 +82,18 @@ export class GoalBoard {
     return this.db.prepare('SELECT * FROM ov_goals WHERE task_id = ?').get(id);
   }
 
-  findByOriginEvent(originEvent) {
-    if (!originEvent) return null;
-    const row = this.db.prepare('SELECT * FROM ov_goals WHERE origin_event = ? ORDER BY rowid DESC LIMIT 1').get(originEvent);
-    return row ? this.view(row) : null;
-  }
-
-  listByOriginEvent(originEvent) {
-    if (!originEvent) return [];
-    return this.db.prepare('SELECT * FROM ov_goals WHERE origin_event = ? ORDER BY rowid ASC').all(originEvent).map((row) => this.view(row));
+  // Called synchronously inside TaskManager.create()'s SQLite transaction so
+  // deduplication and per-occurrence proposal caps are atomic across async waits.
+  reserveInTx({ dedupeKey = null, originScope = null, maxPerScope = null } = {}) {
+    if (dedupeKey) {
+      const existing = this.db.prepare('SELECT * FROM ov_goals WHERE dedupe_key = ? LIMIT 1').get(dedupeKey);
+      if (existing) return { duplicate: true, row: existing };
+    }
+    if (originScope && Number.isInteger(maxPerScope) && maxPerScope > 0) {
+      const count = Number(this.db.prepare('SELECT COUNT(*) AS n FROM ov_goals WHERE origin_scope = ?').get(originScope).n);
+      check(count < maxPerScope, 'goal_proposal_limit', 409);
+    }
+    return { duplicate: false };
   }
 
   // Concise owner-only p2p hint so the Router can connect natural-language
@@ -139,10 +146,10 @@ export class GoalBoard {
 
   // Called in the transaction that creates the scheduler task. It has no
   // synthetic chat message or reply route and cannot authorize a delivery.
-  bind(id, goal, originEvent = null) {
+  bind(id, goal, { originEvent = null, dedupeKey = null, originScope = null } = {}) {
     goal.id = id;
-    this.db.prepare('INSERT INTO ov_goals(task_id, namespace, document, updated_at_ms, origin_event) VALUES (?, ?, ?, ?, ?)')
-      .run(id, this.client.namespace, '{}', this.now(), originEvent);
+    this.db.prepare('INSERT INTO ov_goals(task_id, namespace, document, updated_at_ms, origin_event, dedupe_key, origin_scope) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(id, this.client.namespace, '{}', this.now(), originEvent, dedupeKey, originScope);
     const action = goal.status === 'proposed' ? 'proposed' : goal.status === 'open' ? 'backlog' : 'created';
     this.save(goal, action);
   }
@@ -165,7 +172,7 @@ export class GoalBoard {
     this.wake(goal.id);
   }
 
-  async create(objective, limit, { originEvent = null, status = 'active', source = 'owner', rationale = '' } = {}) {
+  async create(objective, limit, { originEvent = null, dedupeKey = null, originScope = null, maxPerScope = null, status = 'active', source = 'owner', rationale = '' } = {}) {
     check(typeof objective === 'string' && objective.trim() && objective.length <= 3000);
     const text = clean(objective);
     check(text && text === objective.trim().replaceAll('\r', ''), 'goal_sensitive');
@@ -175,8 +182,12 @@ export class GoalBoard {
     check(!rationale || why === rationale.trim().replaceAll('\r', ''), 'goal_sensitive');
     const until = turnBudget(limit);
     check(typeof this.instanceId === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(this.instanceId), 'goal_identity', 409);
-    const resolved = await this.resolveWorker();
-    if (status === 'active') check(!resolved.problem && resolved.runtime, 'worker_unavailable', 409);
+    let runtime = null;
+    if (status === 'active') {
+      const resolved = await this.resolveWorker();
+      check(!resolved.problem && resolved.runtime, 'worker_unavailable', 409);
+      runtime = resolved.runtime;
+    }
     if (!this.client.namespace) {
       try { await this.client.check(); } catch { throw new GoalError('goal_storage', 503); }
     }
@@ -185,15 +196,21 @@ export class GoalBoard {
     const goal = {
       name, instance: this.instanceId, title: Array.from(line(text)).slice(0, 100).join(''), objective: text,
       status, source: source === 'review' ? 'review' : 'owner', ...(why ? { rationale: why } : {}),
+      criteriaVersion: 1,
       turns: 0, until, batch: until, revision: 0, log: [], progress: [], decisions: [],
       question: '', reason: '', next: '', result: '', createdAt: this.now(),
     };
     kanbanPath(this.instanceId, name);
-    const task = this.tasks.create({
+    const created = this.tasks.create({
       rows: [{ source: 'ov-kanban', connector_instance: 'ov-kanban', scope_key: name, event_id: name, seq: null }],
-      title: goal.title, requester: 'owner', reportToOwner: true, runtime: resolved.problem ? null : resolved.runtime, goal, goalOriginEvent: originEvent,
+      title: goal.title, requester: 'owner', reportToOwner: true, runtime,
+      goal, goalOriginEvent: originEvent, goalDedupeKey: dedupeKey, goalOriginScope: originScope, goalMaxPerScope: maxPerScope,
     });
-    return this.view(this.row(task.id));
+    if (created.duplicateGoal) {
+      const existing = this.view(created.duplicateGoal);
+      return Object.assign(existing, { duplicate: true });
+    }
+    return this.view(this.row(created.id));
   }
 
   async apply(input) {
@@ -237,6 +254,7 @@ export class GoalBoard {
           replaced.push(`- [ ] ${goal.objective.replaceAll('\n', '\n  ')}`);
           goal.objective = nextObjective;
           goal.title = Array.from(line(nextObjective)).slice(0, 100).join('');
+          goal.criteriaVersion = (goal.criteriaVersion ?? 1) + 1;
           titleChanged = true;
         }
       }
@@ -259,24 +277,35 @@ export class GoalBoard {
       check(!text || answer === text.trim().replaceAll('\r', ''), 'goal_sensitive');
       check(action !== 'answer' || answer);
       check(!this.row(id).sync_error, 'goal_storage', 409);
+      const expectedRevision = revision ?? goal.revision;
       let runtimeToBind = null;
       if (action === 'start' && !this.tasks.get(id)?.runtime) {
         const resolved = await this.resolveWorker();
         check(!resolved.problem && resolved.runtime, 'worker_unavailable', 409);
         runtimeToBind = resolved.runtime;
       }
-      const previous = [goal.reason, goal.question];
-      const context = goal.question || (goal.status === 'blocked' ? goal.reason : '');
-      if (answer || context) {
-        goal.decisions.push(`${when(this.now())} ${context ? line(context) + ' → ' : ''}${line(answer) || `/goal ${action}`}`);
-      }
-      goal.status = 'active';
-      goal.question = goal.reason = '';
-      goal.batch = turnBudget(limit ?? goal.batch);
-      goal.until = goal.turns + goal.batch;
+      // Re-read and re-validate inside the transaction after any async await
+      // so a concurrent cancel/edit wins cleanly with goal_stale.
       this.tasks.transaction(() => {
+        const latestRow = this.row(id);
+        check(latestRow, 'goal_not_found', 404);
+        const latest = JSON.parse(latestRow.document);
+        check(latest.revision === expectedRevision, 'goal_stale', 409);
+        check(action === 'answer' ? latest.status === 'needs_user'
+          : action === 'start' ? BACKLOG.has(latest.status)
+            : ['paused', 'blocked'].includes(latest.status), 'goal_state', 409);
+        check(!latestRow.sync_error, 'goal_storage', 409);
+        const previous = [latest.reason, latest.question];
+        const context = latest.question || (latest.status === 'blocked' ? latest.reason : '');
+        if (answer || context) {
+          latest.decisions.push(`${when(this.now())} ${context ? line(context) + ' → ' : ''}${line(answer) || `/goal ${action}`}`);
+        }
+        latest.status = 'active';
+        latest.question = latest.reason = '';
+        latest.batch = turnBudget(limit ?? latest.batch);
+        latest.until = latest.turns + latest.batch;
         if (runtimeToBind) this.db.prepare('UPDATE tasks SET runtime = ? WHERE id = ?').run(runtimeToBind, id);
-        this.save(goal, action, previous);
+        this.save(latest, action, previous);
       });
     }
     return this.view(this.row(id));
@@ -343,6 +372,9 @@ export class GoalBoard {
     goal.turns = task.turns;
     const step = report?.kanban_json ? JSON.parse(report.kanban_json) : null;
     if (report?.state === 'done' && step) {
+      const expectedCriteria = goal.criteriaVersion ?? 1;
+      const seenCriteria = task.kanban_criteria_version ?? expectedCriteria;
+      const staleCriteria = step.complete && seenCriteria < expectedCriteria;
       const progress = `#${task.turns} ${line(report.summary)} · ${line(step.evidence)}`;
       const repeated = !step.complete && goal.next === line(step.next)
         && goal.progress.at(-1)?.replace(/^#\d+ /, '') === progress.replace(/^#\d+ /, '');
@@ -355,13 +387,24 @@ export class GoalBoard {
         goal.artifacts = all.slice(-20);
         replaced.push(...all.slice(0, -20));
       }
-      goal.next = step.complete ? '' : line(step.next);
-      if (step.complete) {
-        goal.status = 'done';
-        goal.result = clean(report.draft);
-      } else if (repeated || task.turns >= goal.until) {
-        goal.status = 'paused';
-        goal.reason = repeated ? '连续两轮结果和下一步相同，已暂停。' : '已用完本批轮数。';
+      if (staleCriteria) {
+        // The objective changed after this worker claimed its turn. Keep its
+        // evidence as history, but never certify the new acceptance criteria.
+        if (clean(report.draft)) replaced.push(clean(report.draft));
+        goal.next = '按更新后的目标和验收条件核验剩余项。';
+        if (task.turns >= goal.until) {
+          goal.status = 'paused';
+          goal.reason = '本轮启动后目标验收条件已更新，原执行结果已保留为历史，请恢复后按新条件继续验证。';
+        }
+      } else {
+        goal.next = step.complete ? '' : line(step.next);
+        if (step.complete) {
+          goal.status = 'done';
+          goal.result = clean(report.draft);
+        } else if (repeated || task.turns >= goal.until) {
+          goal.status = 'paused';
+          goal.reason = repeated ? '连续两轮结果和下一步相同，已暂停。' : '已用完本批轮数。';
+        }
       }
     } else if (report?.state === 'needs_user') {
       goal.status = 'needs_user';
@@ -418,20 +461,43 @@ export class GoalBoard {
       && goal.instance === this.instanceId, 'goal_identity', 409);
   }
 
+  failStart(id, error) {
+    const row = this.row(id);
+    if (this.stopped || !row) return;
+    const goal = JSON.parse(row.document);
+    if (goal.status !== 'active') return;
+    const failure = line(error);
+    goal.status = 'blocked';
+    goal.reason = failure ? `无法准备目标工作目录：${failure.slice(0, 400)}` : '无法准备目标工作目录，请检查工作区后恢复。';
+    this.tasks.transaction(() => this.save(goal, 'start_failed', [], true));
+  }
+
   // A turn may have queued behind other workers for hours. Read the file
   // when the slot becomes available, before spending a turn or starting work.
   async canStart(id) {
     const row = this.row(id);
-    if (this.stopped || !row || row.sync_error) return false;
+    if (this.stopped || !row || row.sync_error) return { state: 'stop' };
     const goal = JSON.parse(row.document);
-    if (goal.status !== 'active' || this.tasks.get(id).status !== 'queued') return false;
+    if (goal.status !== 'active' || this.tasks.get(id).status !== 'queued') return { state: 'stop' };
     try {
       this.checkIdentity(row, goal);
       await verifyKanban(this.client, goal);
-      return !this.stopped && this.current(id).revision === goal.revision && this.tasks.get(id).status === 'queued';
+      if (this.stopped) return { state: 'stop' };
+      const latestRow = this.row(id);
+      if (!latestRow || latestRow.sync_error) return { state: 'stop' };
+      const latest = JSON.parse(latestRow.document);
+      if (latest.revision !== goal.revision) return { state: latest.status === 'active' ? 'retry' : 'stop' };
+      return this.tasks.get(id).status === 'queued'
+        ? { state: 'ready', criteriaVersion: latest.criteriaVersion ?? 1 }
+        : { state: 'stop' };
     } catch (error) {
-      if (!this.stopped && this.current(id).revision === goal.revision) this.syncFailed(id, error);
-      return false;
+      if (this.stopped) return { state: 'stop' };
+      const latestRow = this.row(id);
+      if (!latestRow || latestRow.sync_error) return { state: 'stop' };
+      const latest = JSON.parse(latestRow.document);
+      if (latest.revision !== goal.revision) return { state: latest.status === 'active' ? 'retry' : 'stop' };
+      this.syncFailed(id, error);
+      return { state: 'stop' };
     }
   }
 
