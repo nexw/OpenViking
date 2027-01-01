@@ -1291,3 +1291,307 @@ test('a crash after the outbox sent a question replays the same key across a bud
   assert.equal(s.board.row('t1').notify_pending, 0);
   assert.equal(s.board.current('t1').status, 'needs_user');
 });
+
+test('entry policy reserves goals for outcome-dependent iterative work and keeps predictable tasks ordinary', () => {
+  const policy = assembleConversationPolicy({ scheduler: 'workers' });
+  assert.match(policy, /predictable, step-known work/);
+  assert.match(policy, /ordinary external-action or restart tasks/);
+  assert.match(policy, /depends on the outcome of the previous experiment or check/);
+  assert.match(policy, /\[goal handoff\]/);
+});
+
+test('restart handoff with owner approval routes through Router inbox, survives reboot, and resumes verification once', async (t) => {
+  const s = setup(t);
+  const created = await s.add(3);
+  await settle();
+  const question = '更新已落盘并测过，重启会短暂中断服务，现在可以重启吗？';
+  await s.finish({
+    state: 'needs_user',
+    question,
+    summary: 'Files updated and tests passed; ready for primary restart.',
+    handoff: {
+      kind: 'restart',
+      target: 'primary',
+      action: '确认仍为旧进程后重启 primary 一次',
+      payload: '/tmp/pre-restart-handoff.md',
+      needs_approval: true,
+    },
+  });
+  assert.equal(s.turns.length, 1);
+  assert.equal(s.notices.length, 1);
+  assert.equal(s.service.connectors.calls.at(-1).input.content.text, question);
+
+  const waiting = s.board.view(s.board.row('t1'));
+  assert.equal(waiting.status, 'needs_user');
+  assert.equal(waiting.handoff.status, 'awaiting_approval');
+  assert.match(s.board.hintFor({ chatType: 'p2p' }, { owner: true }), new RegExp(`handoff=${waiting.handoff.id}:restart:awaiting_approval`));
+
+  const waitingDetail = executeTasksCommand(parseCommand('/tasks t1'), {
+    event: { chatType: 'p2p', senderType: 'user' },
+    connectors: { isOwner: () => true },
+    tasks: s.tasks,
+  });
+  assert.match(waitingDetail.text, /交接：重启 · primary · 等你确认/);
+  assert.match(JSON.stringify(waitingDetail.card), /答复并交接/);
+
+  // Owner approves: worker must NOT wake yet; handoff goes to Router inbox.
+  const answered = await s.board.apply({ action: 'answer', id: 't1', revision: waiting.revision, text: 'ok，可以重启' });
+  await settle();
+  assert.equal(s.turns.length, 1);
+  assert.equal(answered.status, 'handing_off');
+  const live = s.board.view(s.board.row('t1'));
+  assert.equal(live.handoff.status, 'dispatched');
+  assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM inbox_pending').get().n, 1);
+  const inboxRow = s.db.prepare('SELECT * FROM inbox_pending LIMIT 1').get();
+  const inboxItem = JSON.parse(inboxRow.item_json);
+  const inboxMeta = JSON.parse(inboxRow.meta_json);
+  assert.equal(inboxMeta.kind, 'goal.handoff');
+  assert.match(inboxItem.text, new RegExp(`handoff_id=${live.handoff.id}`));
+  assert.match(inboxItem.text, new RegExp(`revision=${live.revision}`));
+  assert.match(inboxItem.text, /approval_text: ok，可以重启/);
+  assert.match(inboxItem.text, /\/tmp\/pre-restart-handoff\.md/);
+
+  // Duplicate answer is rejected cleanly and does not enqueue another handoff.
+  await assert.rejects(
+    s.board.apply({ action: 'answer', id: 't1', revision: waiting.revision, text: '再重启一次' }),
+    (err) => err.code === 'goal_stale',
+  );
+  assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM inbox_pending').get().n, 1);
+  assert.equal(s.turns.length, 1);
+
+  // Ended worker token cannot settle its own handoff.
+  await assert.rejects(
+    s.service.call('goal', {
+      action: 'handoff_result', goal_id: 't1', handoff_id: live.handoff.id, revision: live.revision, outcome: 'restarting',
+    }, { authority: s.turns[0].authority }),
+    (err) => err.code === 'authority_revoked' || err.code === 'owner_required',
+  );
+  // Even calling goalAction directly as a worker task is refused.
+  await assert.rejects(
+    s.service.goalAction({
+      action: 'handoff_result', goal_id: 't1', handoff_id: live.handoff.id, revision: live.revision, outcome: 'restarting',
+    }, { task: 't1', authority: 'router', trace: {} }),
+    (err) => err.code === 'owner_required',
+  );
+
+  // Router overview includes handing_off in 进行中 with pause/stop controls.
+  const overview = executeTasksCommand(parseCommand('/tasks'), {
+    event: { chatType: 'p2p', senderType: 'user' },
+    connectors: { isOwner: () => true },
+    tasks: s.tasks,
+  });
+  assert.match(overview.text, /进行中[\s\S]*t1 交接中/);
+
+  // Router claims restart (no decision_id needed). Duplicate claim is rejected.
+  const claimed = await s.routerGoal({
+    action: 'handoff_result', goal_id: 't1', handoff_id: live.handoff.id, revision: live.revision, outcome: 'restarting',
+  });
+  assert.equal(claimed.data.goal.handoff.status, 'restarting');
+  await assert.rejects(
+    s.routerGoal({
+      action: 'handoff_result', goal_id: 't1', handoff_id: live.handoff.id, revision: live.revision, outcome: 'restarting',
+    }),
+    (err) => err.code === 'goal_state',
+  );
+
+  // Calling restore() inside the SAME bootId must NOT prematurely wake the worker.
+  s.board.restore();
+  await settle();
+  assert.equal(s.turns.length, 1);
+  assert.equal(s.board.current('t1').status, 'handing_off');
+
+  // Consume inbox item as Router would before reboot, then reboot (new bootId).
+  s.db.prepare('DELETE FROM inbox_pending').run();
+  s.boot();
+  await settle();
+  assert.equal(s.board.current('t1').status, 'active');
+  assert.equal(s.board.view(s.board.row('t1')).handoff.status, 'succeeded');
+  assert.equal(s.turns.length, 2);
+  assert.match(s.turns[1].prompt, /## Handoff[\s\S]*- status: succeeded[\s\S]*已重启并恢复启动/);
+
+  // Post-restart verification completes the goal and archives terminal handoff.
+  await s.finish(done);
+  assert.equal(s.board.current('t1').status, 'done');
+  assert.equal(s.board.current('t1').handoff, undefined);
+  assert.equal(created.id, 't1');
+});
+
+test('already-authorized external_action handoff dispatches straight to Router without spamming owner and blocks duplicates', async (t) => {
+  const s = setup(t);
+  await s.add(3);
+  await settle();
+  await s.finish({
+    state: 'done',
+    summary: 'Prepared PR body for release',
+    goal: { complete: false, evidence: 'patch tested locally', next: 'verify published PR URL after Router opens it' },
+    handoff: {
+      kind: 'external_action',
+      target: 'repo/main',
+      action: 'open PR with prepared payload',
+      payload: 'title: fix\nbody: tested',
+      needs_approval: false,
+    },
+  });
+  assert.equal(s.turns.length, 1);
+  assert.equal(s.notices.length, 0);
+  const live = s.board.view(s.board.row('t1'));
+  assert.equal(live.status, 'handing_off');
+  assert.equal(live.handoff.status, 'dispatched');
+
+  await s.routerGoal({
+    action: 'handoff_result', goal_id: 't1', handoff_id: live.handoff.id, revision: live.revision, outcome: 'claimed',
+  });
+  await assert.rejects(
+    s.routerGoal({
+      action: 'handoff_result', goal_id: 't1', handoff_id: live.handoff.id, revision: live.revision, outcome: 'claimed',
+    }),
+    (err) => err.code === 'goal_state',
+  );
+
+  // Settling as succeeded resumes worker for verification turn.
+  await s.routerGoal({
+    action: 'handoff_result', goal_id: 't1', handoff_id: live.handoff.id, revision: live.revision,
+    outcome: 'succeeded', detail: 'PR #42 opened',
+  });
+  await settle();
+  assert.equal(s.board.current('t1').status, 'active');
+  assert.equal(s.turns.length, 2);
+  assert.match(s.turns[1].prompt, /PR #42 opened/);
+});
+
+test('pausing, cancelling, declining or editing criteria cancels unexecuted handoffs safely', async (t) => {
+  const s = setup(t);
+  await s.add(3);
+  await settle();
+  await s.finish({
+    state: 'done',
+    summary: 'Prepared restart',
+    goal: { complete: false, evidence: 'checked files', next: 'verify restart' },
+    handoff: { kind: 'restart', target: 'primary', action: 'restart once', needs_approval: false },
+  });
+  const live = s.board.view(s.board.row('t1'));
+  // Pause invalidates the dispatched handoff so Router cannot execute it.
+  await s.board.apply({ action: 'pause', id: 't1', revision: live.revision });
+  assert.equal(s.board.view(s.board.row('t1')).handoff.status, 'cancelled');
+  await assert.rejects(
+    s.routerGoal({
+      action: 'handoff_result', goal_id: 't1', handoff_id: live.handoff.id, revision: live.revision, outcome: 'restarting',
+    }),
+    (err) => err.code === 'goal_stale',
+  );
+
+  // Resume and trigger an external_action handoff, then edit objective to cancel it.
+  await s.board.apply({ action: 'resume', id: 't1' });
+  await settle();
+  await s.finish({
+    state: 'done',
+    summary: 'Ready to publish comment',
+    goal: { complete: false, evidence: 'draft reviewed', next: 'verify comment' },
+    handoff: { kind: 'external_action', target: 'doc-1', action: 'post comment', needs_approval: false },
+  });
+  const live2 = s.board.view(s.board.row('t1'));
+  await s.board.apply({ action: 'edit', id: 't1', revision: live2.revision, text: '新的验收条件' });
+  assert.equal(s.board.current('t1').status, 'paused');
+  assert.equal(s.board.view(s.board.row('t1')).handoff.status, 'cancelled');
+
+  // Owner declining in approval_text lets Router cancel cleanly without waking worker.
+  await s.board.apply({ action: 'resume', id: 't1' });
+  await settle();
+  await s.finish({
+    state: 'needs_user',
+    question: '现在重启吗？',
+    summary: 'Ready to restart',
+    handoff: { kind: 'restart', target: 'primary', action: 'restart once', needs_approval: true },
+  });
+  const wait3 = s.board.view(s.board.row('t1'));
+  await s.board.apply({ action: 'answer', id: 't1', revision: wait3.revision, text: '先别重启' });
+  await settle();
+  const live3 = s.board.view(s.board.row('t1'));
+  assert.equal(s.turns.length, 3);
+  await s.routerGoal({
+    action: 'handoff_result', goal_id: 't1', handoff_id: live3.handoff.id, revision: live3.revision,
+    outcome: 'cancelled', detail: 'owner declined restart',
+  });
+  await settle();
+  assert.equal(s.board.current('t1').status, 'paused');
+  assert.equal(s.turns.length, 3);
+});
+
+test('handoff failure, interrupted dispatch recovery, turn budget cap, and invalid handoff schemas', async (t) => {
+  const s = setup(t);
+  await s.add(3);
+  await settle();
+
+  // Validation checks
+  await assert.rejects(
+    s.report({
+      state: 'done', summary: 'x', goal: { complete: false, evidence: 'ok', next: 'next' },
+      handoff: { kind: 'restart', target: 'primary', action: 'restart', needs_approval: true },
+    }),
+    /needs_user/,
+  );
+  await assert.rejects(
+    s.report({
+      state: 'needs_user', question: 'ok?',
+      handoff: { kind: 'restart', target: 'primary', action: 'restart', needs_approval: false },
+    }),
+    /state=done/,
+  );
+  await assert.rejects(
+    s.report({
+      state: 'done', summary: 'x', goal: { complete: true, evidence: 'ok' }, draft: 'done',
+      handoff: { kind: 'external_action', target: 'x', action: 'y', needs_approval: false },
+    }),
+    /goal\.complete=false/,
+  );
+
+  // Dispatched handoff whose inbox item disappeared before restart becomes blocked instead of re-executing.
+  await s.finish({
+    state: 'done', summary: 'ready', goal: { complete: false, evidence: 'ok', next: 'verify' },
+    handoff: { kind: 'external_action', target: 'repo/pr', action: 'publish', needs_approval: false },
+  });
+  await settle();
+  s.db.prepare('DELETE FROM inbox_pending').run();
+  s.boot();
+  await settle();
+  assert.equal(s.board.current('t1').status, 'blocked');
+  assert.equal(s.board.view(s.board.row('t1')).handoff.status, 'failed');
+  assert.equal(s.notices.length, 1);
+
+  // Turn budget exhaustion pauses without dispatching handoff.
+  await s.board.apply({ action: 'resume', id: 't1', limit: 1 });
+  await settle();
+  await s.finish({
+    state: 'done', summary: 'last turn', goal: { complete: false, evidence: 'ok', next: 'verify' },
+    handoff: { kind: 'external_action', target: 'repo/pr', action: 'publish', needs_approval: false },
+  });
+  assert.equal(s.board.current('t1').status, 'paused');
+  assert.match(s.board.current('t1').reason, /已用完本批轮数/);
+  assert.equal(s.db.prepare('SELECT COUNT(*) AS n FROM inbox_pending').get().n, 0);
+
+  // Explicit failed outcome blocks the goal and notifies owner cleanly.
+  await s.board.apply({ action: 'resume', id: 't1', limit: 3 });
+  await settle();
+  await s.finish({
+    state: 'done', summary: 'retry publish', goal: { complete: false, evidence: 'ok', next: 'verify' },
+    handoff: { kind: 'external_action', target: 'repo/pr', action: 'publish', needs_approval: false },
+  });
+  await settle();
+  const liveFail = s.board.view(s.board.row('t1'));
+  await s.routerGoal({
+    action: 'handoff_result', goal_id: 't1', handoff_id: liveFail.handoff.id, revision: liveFail.revision,
+    outcome: 'failed', detail: 'permission denied',
+  });
+  await settle();
+  assert.equal(s.board.current('t1').status, 'blocked');
+  assert.equal(s.board.view(s.board.row('t1')).handoff.status, 'failed');
+  assert.match(s.notices.at(-1).text, /permission denied/);
+  s.db.prepare('DELETE FROM inbox_pending').run();
+
+  // Inbox restore preserves goal.handoff past maxAgeMs.
+  const old = Date.now() - 10 * 86_400_000;
+  s.db.prepare('INSERT INTO inbox_pending(scope_key, seq, item_json, meta_json, created_at_ms) VALUES (?, NULL, ?, ?, ?)')
+    .run('goal:test', JSON.stringify({ text: '[goal handoff]' }), JSON.stringify({ kind: 'goal.handoff' }), old);
+  const inbox = new MessageInbox({ db: s.db, runtime: { snapshot: () => ({ work: { turnInProgress: true } }) } });
+  assert.equal(inbox.restore(), 1);
+});

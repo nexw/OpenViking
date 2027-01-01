@@ -710,6 +710,7 @@ export class ActionService {
         state: input.state, summary: input.summary ?? '', draft: input.draft ?? '', question: input.question ?? '', artifacts: input.artifacts ?? [],
         publicProgress: input.public_progress ?? '',
         goal: input.goal ?? null,
+        handoff: input.handoff ?? null,
       });
     } catch (error) {
       throw blocked('invalid_input', `${error.message}. ${NO_ACTION}`);
@@ -717,6 +718,7 @@ export class ActionService {
     const kanban = Boolean(this.tasks?.get(caller.task)?.kanban_id);
     return {
       text: input.state === 'progress' ? 'Recorded. Keep working; finish with a final report.'
+        : kanban && input.handoff ? 'Recorded. End your turn now: your worker pauses while the handoff goes through the owner/Router.'
         : kanban ? 'Recorded. End your turn now: the Core updates the board from your report.'
           : 'Recorded. End your turn now: the agent relays your report.',
       data: { state: input.state },
@@ -2420,20 +2422,20 @@ export class ActionService {
   async goalAction(input, caller) {
     if (!this.goals) throw blocked('unsupported', `Goals are not enabled on this instance. ${NO_ACTION}`);
     const { action } = input;
-    const { row, timer } = this.ownerGoalDecision(input, caller, { allowTimer: ['list', 'get', 'propose'].includes(action) });
     const compact = (goal) => ({
       id: goal.id, revision: goal.revision, criteriaVersion: goal.criteriaVersion ?? 1,
       status: goal.status, source: goal.source ?? 'owner',
       turns: goal.turns, until: goal.until, batch: goal.batch,
       title: goal.title, objective: goal.objective, rationale: goal.rationale || null,
       question: goal.question || null, reason: goal.reason || null,
-      next: goal.next || null, progress: goal.progress, decisions: goal.decisions ?? [],
+      next: goal.next || null, handoff: goal.handoff ?? null, progress: goal.progress, decisions: goal.decisions ?? [],
       artifacts: goal.artifacts ?? [], result: goal.result || null,
       uri: goal.uri, syncError: goal.syncError, pending: goal.pending,
     });
     const summary = (goal) => `${goal.id} [${goal.syncError ? `sync_error=${goal.syncError}` : goal.status} rev=${goal.revision} ${goal.turns}/${goal.until}] ${goal.title}`
       + (goal.rationale ? ` | rationale: ${goal.rationale}` : '')
       + (goal.question ? ` | question: ${goal.question}` : '')
+      + (goal.handoff ? ` | handoff: ${goal.handoff.id} ${goal.handoff.kind} ${goal.handoff.status}` : '')
       + (goal.reason ? ` | reason: ${goal.reason}` : '')
       + (goal.next ? ` | next: ${goal.next}` : '')
       + (goal.progress?.length ? ` | latest: ${goal.progress.at(-1)}` : '');
@@ -2443,6 +2445,7 @@ export class ActionService {
         `Objective:\n${goal.objective}`,
         goal.rationale ? `Rationale:\n${goal.rationale}` : '',
         goal.question ? `Question:\n${goal.question}` : '',
+        goal.handoff ? `Handoff:\n${goal.handoff.id} [${goal.handoff.status}] ${goal.handoff.kind} -> ${goal.handoff.target}\nAction: ${goal.handoff.action}${goal.handoff.payload ? `\nPayload: ${goal.handoff.payload}` : ''}${goal.handoff.approval ? `\nApproval: ${goal.handoff.approval}` : ''}${goal.handoff.outcome ? `\nOutcome: ${goal.handoff.outcome}` : ''}` : '',
         goal.reason ? `Reason:\n${goal.reason}` : '',
         goal.next ? `Next:\n${goal.next}` : '',
         goal.decisions?.length ? `Decisions:\n${goal.decisions.map((item) => `- ${item}`).join('\n')}` : '',
@@ -2471,6 +2474,26 @@ export class ActionService {
       };
       return blocked(error.code, `${notes[error.code] ?? error.code} ${NO_ACTION}`);
     };
+    if (action === 'handoff_result') {
+      if (caller.task) throw blocked('owner_required', `Only the Router may settle a goal handoff. ${NO_ACTION}`);
+      this.assertAuthority(caller.authority);
+      caller.trace.invoked = true;
+      try {
+        const updated = compact(this.goals.settleHandoff({
+          id: input.goal_id, handoffId: input.handoff_id, revision: input.revision,
+          outcome: input.outcome, detail: input.detail ?? '',
+        }));
+        const guidance = input.outcome === 'restarting'
+          ? `Restart claimed for ${summary(updated)}. Notify the owner first, then perform the restart. Do not restart again if this call had failed.`
+          : input.outcome === 'claimed'
+            ? `Handoff claimed for ${summary(updated)}. Execute the authorized action once, then report outcome="succeeded" or "failed".`
+            : `Settled handoff for ${summary(updated)}.`;
+        return { text: guidance, data: { goal: updated } };
+      } catch (error) {
+        throw mapGoalError(error);
+      }
+    }
+    const { row, timer } = this.ownerGoalDecision(input, caller, { allowTimer: ['list', 'get', 'propose'].includes(action) });
     if (action === 'list') {
       const goals = this.goals.list().slice(0, 20).map(compact);
       return {
