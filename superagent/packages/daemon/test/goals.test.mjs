@@ -8,6 +8,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 import { ActionService } from '../src/actions/service.mjs';
+import { assembleConversationPolicy } from '../src/conversation-policy.mjs';
 import { executeCommand, parseCommand } from '../src/commands.mjs';
 import { executeGoalCommand, GoalBoard } from '../src/goals.mjs';
 import { MessageInbox } from '../src/inbox.mjs';
@@ -142,6 +143,13 @@ function setup(t, { slots = 1 } = {}) {
 }
 
 test('owner starts a private OV Kanban goal, keeps its worker and closes only with evidence', async (t) => {
+test('ordinary confirmations describe the deliverable and reserve management details for requests', () => {
+  const policy = assembleConversationPolicy({ scheduler: 'workers' });
+  assert.match(policy, /briefly confirm only the deliverable/);
+  assert.match(policy, /explicit requests for details or help/);
+  assert.doesNotMatch(policy, /confirm the created goal ID and turn budget/);
+});
+
   const s = setup(t);
   assert.equal((await s.command('/goal add private', false)).ok, false);
   assert.equal((await s.command('/goal add private', true, 'group')).ok, false);
@@ -149,7 +157,8 @@ test('owner starts a private OV Kanban goal, keeps its worker and closes only wi
   assert.equal((await s.command('/goal add API_KEY=abcdef0123456789')).ok, false);
   assert.equal(s.board.list().length, 0);
   const created = await s.command('/goal add --rounds 3 发布 "A": 版本\n检查文档');
-  assert.match(created.text, /t1.*0\/3/);
+  assert.equal(created.text, '开始处理“发布 "A": 版本 检查文档”。');
+  assert.match((await s.command('/goal t1')).text, /t1.*0\/3/);
   await settle();
   const [goal] = s.board.list();
   const md = () => s.client.files.get(goal.uri).content;
@@ -179,19 +188,42 @@ test('owner starts a private OV Kanban goal, keeps its worker and closes only wi
   assert.equal((await s.command('/goal resume t1')).ok, false);
 });
 
+test('routine messages carry just the question and result while explicit details preserve context', async (t) => {
+  const s = setup(t);
+  await s.add();
+  await s.finish(step('private next step'));
+  const question = '更新会短暂中断服务，现在可以重启吗？';
+  await s.finish({ state: 'needs_user', question });
+  assert.equal(s.service.connectors.calls.at(-1).input.content.text, question);
+  assert.match(s.turns.at(-1).prompt, /stand alone/);
+  const detail = (await s.command('/goal show t1')).text;
+  for (const part of ['t1', '2/5 轮', question, 'private next step', '12 passing tests', '/goal answer t1', 'viking://']) {
+    assert.ok(detail.includes(part), part);
+  }
+  await s.command('/goal answer t1 可以');
+  await settle();
+  const draft = '两种卡片都已验证。\n[查看报告](https://example.org/report)';
+  await s.finish({ ...done, draft });
+  assert.deepEqual(s.notices.map(n => n.text), [question, draft]);
+  assert.equal(s.service.connectors.calls.at(-1).input.content.text, draft);
+});
+
 test('approval and external blockers stop the loop. Only an explicit answer reopens the question', async (t) => {
   const s = setup(t);
   await s.add();
   await s.finish({ state: 'needs_user', question: 'Which target?' });
   assert.equal(s.turns.length, 1);
-  assert.match(s.notices[0].text, /Which target\?[\s\S]*\/goal answer/);
+  assert.equal(s.notices[0].text, 'Which target?');
+  assert.match((await s.command('/goal t1')).text, /Which target\?[\s\S]*\/goal answer/);
   assert.equal((await s.command('/goal resume t1')).ok, false);
   assert.equal((await s.command('/goal answer t1')).ok, false);
   assert.throws(() => s.tasks.route('t1', [{ seq: 12 }], 'owner'), /Only the owner/);
-  assert.equal((await s.command('/goal answer t1 staging only')).ok, true);
+  assert.deepEqual(await s.command('/goal answer t1 staging only'), { ok: true, text: '收到，按你的答复继续。' });
   await settle();
   assert.match(s.turns[1].prompt, /Which target\? → staging only/);
-  await s.finish({ state: 'blocked', summary: 'waiting for build' });
+  await s.finish({ state: 'blocked', summary: 'internal build log', draft: '构建还没结束，暂时无法验证。' });
+  assert.equal(s.notices.at(-1).text, '构建还没结束，暂时无法验证。');
+  assert.match((await s.command('/goal t1')).text, /internal build log/);
   assert.equal(s.board.current('t1').status, 'blocked');
   assert.equal(s.turns.length, 2);
   await s.command('/goal resume t1 build is ready');
@@ -199,6 +231,7 @@ test('approval and external blockers stop the loop. Only an explicit answer reop
   assert.match(s.turns[2].prompt, /build is ready/);
   await s.finish(null, { text: 'done' });
   assert.equal(s.board.current('t1').status, 'blocked');
+  assert.doesNotMatch(s.notices.at(-1).text, /internal build log|构建还没结束|t1|viking:|\/goal/);
   assert.equal(s.turns.length, 3);
 });
 
@@ -208,10 +241,13 @@ test('the turn limit, repetitive work, pause and cancellation cannot auto-restar
   await s.finish(step());
   assert.equal(s.board.current('t1').status, 'paused');
   assert.equal(s.turns.length, 1);
+  assert.match(s.notices.at(-1).text, /还没完成.*继续吗/);
+  assert.doesNotMatch(s.notices.at(-1).text, /轮|t1|\/goal|viking:|fixed the parser/);
   await s.command('/goal resume t1 --rounds 3');
   await settle();
   await s.finish(step());
   assert.match(s.board.current('t1').reason, /相同/);
+  assert.match(s.notices.at(-1).text, /没有新进展/);
   await s.command('/goal resume t1');
   await settle();
   const running = s.turns.at(-1);
@@ -271,7 +307,7 @@ test('an interrupt after a report neither repeats work nor bypasses an approval'
   await settle();
   assert.match(s.turns.at(-1).prompt, /result\.md/);
   await s.report({ state: 'needs_user', question: 'Publish?' });
-  await s.command('/goal pause t1');
+  assert.equal((await s.command('/goal pause t1')).text, 'Publish?');
   await s.finish(null);
   assert.equal(s.board.current('t1').status, 'needs_user');
   assert.equal((await s.command('/goal resume t1')).ok, false);
@@ -279,7 +315,7 @@ test('an interrupt after a report neither repeats work nor bypasses an approval'
   await settle();
   const doneReply = await s.report(done);
   assert.match(doneReply.text, /Core updates the board/);
-  await s.command('/goal pause t1');
+  assert.equal((await s.command('/goal pause t1')).text, done.draft);
   await s.finish(null);
   assert.equal(s.board.current('t1').status, 'done');
   assert.equal(s.board.current('t1').log.at(-1).text, '#3 → done');
@@ -298,7 +334,7 @@ test('a failed final publish withholds completion until a successful retry, even
   await s.finish(done);
   assert.equal(s.notices.length, 1);
   assert.match(s.notices[0].text, /同步受阻/);
-  assert.doesNotMatch(s.notices[0].text, /Ready for review/);
+  assert.doesNotMatch(s.notices[0].text, /Ready for review|t1|\/goal|viking:/);
   s.boot();
   s.client.offline = false;
   await s.command('/goal retry t1');
@@ -521,12 +557,14 @@ test('a fresh private board on a legacy server can create missing parent directo
   assert.match(s.client.files.get(goal.uri).content, /status: done/);
 });
 
-test('long reports keep the complete result on OV and preserve the address in a bounded chat notice', async (t) => {
+test('long reports keep the complete result on OV and give a bounded preview without control metadata', async (t) => {
   const s = setup(t);
   const { uri } = await s.add();
   await s.finish({ ...done, draft: '验证通过'.repeat(4000) + 'the end' });
   assert.ok(s.notices[0].text.length < 3500);
-  assert.ok(s.notices[0].text.endsWith(uri));
+  assert.match(s.notices[0].text, /^验证通过.*已省略/s);
+  assert.doesNotMatch(s.notices[0].text, /t1|\/goal|viking:|Console/);
+  assert.ok((await s.command('/goal t1')).text.endsWith(uri));
   assert.match(s.client.files.get(uri).content, /the end/);
 });
 
@@ -592,6 +630,8 @@ test('Router goal tool enforces owner p2p authority, deduplicates create, suppor
   const created = await s.routerGoal({ action: 'create', objective: '逐项修复 CSV 导入并跑回归验证', rounds: 4, decision_id: p2p1.event_id });
   assert.equal(created.data.goal.id, 't1');
   assert.equal(created.data.goal.until, 4);
+  assert.match(created.text, /confirm only the deliverable/i);
+  assert.doesNotMatch(created.text, /turn budget|\/goal|Console/);
   const dup = await s.routerGoal({ action: 'create', objective: '重复调用', decision_id: p2p1.event_id });
   assert.equal(dup.data.duplicate, true);
   assert.equal(dup.data.goal.id, 't1');
@@ -658,7 +698,8 @@ test('backlog (open/proposed) syncs to OV without starting workers, allows revie
   const s = setup(t);
   const todo = await s.command('/goal todo --rounds 4 补齐导入模块回归测试');
   assert.equal(todo.ok, true);
-  assert.match(todo.text, /待办.*0\/4/);
+  assert.equal(todo.text, '已记下“补齐导入模块回归测试”，还没开始。');
+  assert.match((await s.command('/goal t1')).text, /待办.*0\/4/);
   await settle();
   assert.equal(s.turns.length, 0);
   const t1 = s.board.view(s.board.row('t1'));
@@ -709,6 +750,8 @@ test('backlog (open/proposed) syncs to OV without starting workers, allows revie
 
   const saved = await s.routerGoal({ action: 'create', status: 'open', objective: '之后再做的重构', decision_id: p2p.event_id });
   assert.equal(saved.data.goal.status, 'open');
+  assert.match(saved.text, /not started/);
+  assert.doesNotMatch(saved.text, /turn budget|\/goal|Console/);
   await settle();
   assert.equal(s.turns.length, 1);
   assert.equal((await s.command('/goal start t2')).ok, true);

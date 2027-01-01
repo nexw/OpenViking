@@ -2496,13 +2496,13 @@ export class ActionService {
         const created = compact(result);
         if (result.duplicate) {
           return {
-            text: `Already created ${summary(created)} from this message. Confirm the goal to the owner in your reply.`,
+            text: `Already created ${summary(created)} from this message. Briefly confirm the existing deliverable and its current status without management details.`,
             data: { goal: created, duplicate: true },
           };
         }
         const guidance = initialStatus === 'open'
-          ? `Added ${summary(created)} to the backlog (not started). Reply to the owner confirming it is saved and can be started with /goal start ${created.id}, the Console, or by telling you to start it.`
-          : `Created ${summary(created)}. Reply to the owner confirming the objective, turn budget (${created.until} turns) and that they can inspect or control it with /goal ${created.id} or the Console.`;
+          ? `Added ${summary(created)} to the backlog (not started). Briefly confirm the item is saved for later without management details.`
+          : `Created ${summary(created)}. Briefly confirm only the deliverable and what you will verify.`;
         return { text: guidance, data: { goal: created } };
       }
       if (action === 'propose') {
@@ -2535,7 +2535,7 @@ export class ActionService {
       };
       const updated = compact(await this.goals.apply(payload));
       return {
-        text: `Updated ${summary(updated)}. Confirm this update to the owner in your reply.`,
+        text: `Updated ${summary(updated)}. Briefly confirm the change without management details unless requested.`,
         data: { goal: updated },
       };
     } catch (error) {
