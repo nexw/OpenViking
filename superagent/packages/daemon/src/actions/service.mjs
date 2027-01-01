@@ -648,7 +648,7 @@ export class ActionService {
   }
 
   async taskStop(input) {
-    if (this.tasks?.get(input.task_id)?.kanban_id) throw blocked('owner_required', 'Manage this private goal with /goal or the console.');
+    if (this.tasks?.get(input.task_id)?.kanban_id) throw blocked('owner_required', 'Manage this private multi-turn task with /tasks or the console.');
     let task;
     try { task = this.requireTasks().stop(input.task_id, input.reason ?? ''); } catch (error) {
       if (error.code) throw error;
@@ -2465,7 +2465,7 @@ export class ActionService {
         goal_sensitive: 'Remove credentials, tokens or control characters from the goal text before submitting.',
         goal_proposal_limit: 'At most 5 candidate goals may be proposed in one review reminder. Summarize the existing proposals for the owner instead.',
         worker_unavailable: 'No worker runtime is available right now. Tell the owner to check /worker settings.',
-        goal_storage: 'OpenViking storage or sync is currently blocked. Tell the owner to check OpenViking connectivity or run /goal retry.',
+        goal_storage: 'OpenViking storage or sync is currently blocked. Tell the owner to check OpenViking connectivity or retry from /tasks.',
         goal_identity: 'OpenViking identity or instance ID configuration is invalid for goals. Tell the owner to check instance settings.',
         invalid_goal: 'Invalid goal parameters (objective/text up to 3000 chars, rationale up to 600 chars, rounds 1-50; edit requires objective or rounds).',
       };

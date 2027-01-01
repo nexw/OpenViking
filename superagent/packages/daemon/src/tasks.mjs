@@ -1006,7 +1006,7 @@ export class TaskManager {
   // blocked it. A stopped task stays stopped, and background reopens nothing.
   route(taskId, rows, role, { requester = null } = {}) {
     const task = this.get(taskId);
-    if (task?.kanban_id) throw new Error('Only the owner can change this goal using /goal or the console');
+    if (task?.kanban_id) throw new Error('Only the owner can change this multi-turn task using /tasks or the console');
     if (!task) throw new Error(`no task ${taskId}`);
     const ended = ENDED.has(task.status);
     if (task.status === 'stopped') {
@@ -2432,9 +2432,17 @@ export class TaskManager {
   // it was asked, and what became of its latest final report.
   facts(task) {
     const delivery = this.delivery(task);
+    let goal = null;
+    if (task.kanban_id) {
+      try {
+        const goalRow = this.kanban?.row(task.id);
+        if (goalRow) goal = this.kanban.view(goalRow);
+      } catch { /* board detached or unavailable */ }
+    }
     return {
       ...task,
-      dormant: this.isDormant(task),
+      ...(goal ? { goal } : {}),
+      dormant: task.kanban_id ? false : this.isDormant(task),
       turnStartedAt: this.running.get(task.id)?.startedAt ?? null,
       chatName: this.chatName(task.origin_chat),
       movedFrom: this.movedFrom(task),
@@ -2446,23 +2454,27 @@ export class TaskManager {
 
   // chatId scopes the view to the tasks asked in one conversation, as a group
   // may only see its own; without it the view is the whole instance (owner).
-  // Each task carries when its round was asked, so a round that reopened a
-  // task is measured from its own start.
-  overview({ recent = 5, chatId = null } = {}) {
+  // Multi-turn private goals are included only when explicitly requested by an
+  // unscoped owner view (never when chatId is set). Each task carries when its
+  // round was asked, so a round that reopened a task is measured from its own start.
+  overview({ recent = 5, chatId = null, includeGoals = false } = {}) {
+    const goalFilter = includeGoals && !chatId ? '' : 't.kanban_id IS NULL AND ';
+    const countGoalFilter = includeGoals && !chatId ? '' : 'kanban_id IS NULL';
     const scope = chatId ? ' AND t.origin_chat = ?' : '';
     const scopeArgs = chatId ? [chatId] : [];
+    const countWhere = [countGoalFilter, ...(chatId ? ['origin_chat = ?'] : [])].filter(Boolean).join(' AND ');
     const live = this.db.prepare(`SELECT t.*, r.opened_at_ms AS round_opened_at_ms FROM tasks t
       LEFT JOIN task_rounds r ON r.task_id = t.id AND r.round = t.round
-      WHERE t.kanban_id IS NULL AND t.status NOT IN ${ENDED_SQL}${scope} ORDER BY t.created_at_ms`).all(...scopeArgs);
+      WHERE ${goalFilter}t.status NOT IN ${ENDED_SQL}${scope} ORDER BY t.created_at_ms`).all(...scopeArgs);
     const ended = this.db.prepare(`SELECT t.*, r.opened_at_ms AS round_opened_at_ms FROM tasks t
       LEFT JOIN task_rounds r ON r.task_id = t.id AND r.round = t.round
-      WHERE t.kanban_id IS NULL AND t.status IN ${ENDED_SQL}${scope} ORDER BY t.ended_at_ms DESC LIMIT ?`).all(...scopeArgs, recent);
+      WHERE ${goalFilter}t.status IN ${ENDED_SQL}${scope} ORDER BY t.ended_at_ms DESC LIMIT ?`).all(...scopeArgs, recent);
     const reserved = [...this.running.values()].filter((slot) => slot.reserved).length;
     const { slots, reservedSlots } = this.limits();
     return {
       live: live.map((task) => this.facts(task)),
       ended: ended.map((task) => this.facts(task)),
-      total: Number(this.db.prepare(`SELECT COUNT(*) AS n FROM tasks WHERE kanban_id IS NULL${chatId ? ' AND origin_chat = ?' : ''}`).get(...scopeArgs).n),
+      total: Number(this.db.prepare(`SELECT COUNT(*) AS n FROM tasks${countWhere ? ` WHERE ${countWhere}` : ''}`).get(...scopeArgs).n),
       slots: { used: this.running.size - reserved, of: slots, reserved, reservedOf: reservedSlots },
       disk: this.disk,
       dormantDays: this.dormantDays(),

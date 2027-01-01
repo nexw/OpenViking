@@ -810,9 +810,12 @@ export class PersonalAgentDaemon {
       threadId: event.threadId,
       messageId: event.messageId,
       actor: event.senderId,
-      // The goal board holds private objectives and answers. Avoid copying
-      // their arguments (even rejected ones) into the shared router journal.
-      text: command.name === 'goal' ? 'slash command /goal' : `slash command ${String(event.content).trim()}`,
+      // Private goals and answers live in /tasks too. Avoid copying their
+      // arguments (even rejected ones) into the shared router journal.
+      text: command.name === 'goal' ? 'slash command /goal'
+        : command.name === 'tasks' && /^(?:answer|resume|start)\s+/i.test(command.arg)
+          ? `slash command /tasks ${command.arg.split(/\s+/)[0]}`
+          : `slash command ${String(event.content).trim()}`,
       dedupeKey: `command:${event.messageId}`,
     });
     // A press of a /tasks card's refresh button is answered off this queue.
@@ -854,13 +857,13 @@ export class PersonalAgentDaemon {
             availability: this.runtimesAvailableHere(), defaults: this.workerDefaults?.() ?? null });
         },
         skills: () => this.executeSkillsCommand(event),
-        goal: (parsed) => executeGoalCommand(parsed, { board: this.goals, owner, event }),
-        statusExtra: () => [workerStatusLine(this.workerSettings ?? null), taskStatusLine(this.tasks), listenStatusText(listen)].filter(Boolean).join('\n'),
+        goal: (parsed) => executeGoalCommand(parsed, { board: this.goals, owner, event, tasks: this.tasks, connectors: this.connectors }),
+        statusExtra: () => [workerStatusLine(this.workerSettings ?? null), taskStatusLine(this.tasks, { includeGoals: !publicView }), listenStatusText(listen)].filter(Boolean).join('\n'),
         // The status card is shared by groups and direct chats; settings stay private.
         runtimeCard: publicView ? null : async (snapshot) => settingsCard({ snapshot: await settingsModels(snapshot, [snapshot.runtime], this.config),
           saved: (runtime) => this.routerSaved(runtime), availability: this.runtimesAvailableHere() }),
         statusCard: (snapshot) => statusCard({ ...statusHeadline(snapshot), snapshot, settings: this.workerSettings ?? null,
-          tasksLine: taskStatusLine(this.tasks), slots: this.tasks?.overview({ recent: 0 }).slots ?? null, listen }),
+          tasksLine: taskStatusLine(this.tasks, { includeGoals: !publicView }), slots: this.tasks?.overview({ recent: 0, includeGoals: !publicView }).slots ?? null, listen }),
         availability: this.runtimesAvailableHere(),
       });
     } catch (error) {
@@ -878,7 +881,7 @@ export class PersonalAgentDaemon {
   }
 
   async replyCommand(outcome, event, inbound, command) {
-    const card = outcome.card ?? commandFeedback(command, outcome);
+    const card = outcome.noCard ? null : (outcome.card ?? commandFeedback(command, outcome));
     const sent = await this.actions.replyToEvent({ ...event, seq: inbound?.seq }, outcome.text, 'command-reply',
       { card, headerIcon: COMMAND_CARD_ICON });
     if (!sent.ok) {

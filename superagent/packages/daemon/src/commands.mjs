@@ -82,10 +82,18 @@ export function commandCandidate(event, { mention = null } = {}) {
   // by. Only that command, with no argument or a task id: never text anyone
   // wrote.
   if (event.kind === 'message.action' && event.messageType === 'card_action') {
-    const { value, option } = event.data?.interaction ?? {};
+    const { value, option, form } = event.data?.interaction ?? {};
     if (event.chatType !== 'p2p' || !event.chatId || !event.replyRoute || value?.[CARD_COMMAND] !== '/tasks') return null;
     const arg = value.refresh === true ? value.arg : option;
     if (value.refresh === true && arg === '') return '/tasks';
+    const validRev = Number.isSafeInteger(value.rev) && value.rev >= 1;
+    if (value.refresh === true && validRev && /^(?:pause|resume|start|approve|retry|stop) t[0-9]{1,6}$/.test(arg ?? '')) {
+      return `/tasks ${arg}`;
+    }
+    if (value.refresh === true && validRev && ['answer', 'resume'].includes(value.action) && /^t[0-9]{1,6}$/.test(value.id ?? '')) {
+      const reply = String(form?.reply ?? '').trim();
+      return reply ? `/tasks ${value.action} ${value.id} ${reply}` : `/tasks ${value.action} ${value.id}`;
+    }
     return /^t[0-9]{1,6}$/.test(arg ?? '') ? `/tasks ${arg}` : null;
   }
   if (event.kind !== 'message.created' || !event.chatId || !event.messageId
@@ -156,7 +164,6 @@ function helpContent(snapshot, publicView) {
         ['/skills', '查看已安装的 OpenViking Skills'],
         ['/worker', '打开 Worker 设置卡片；/worker slots <n> [reserved <m>] 设置全范围槽位'],
         ['/tasks [编号 | stop 编号]', '查看或停止后台任务'],
-        ['/goal', '管理目标，/goal add <目标和验收条件> 创建并分轮推进'],
         ['/task <编号>', '查看后台任务详情'],
       ]],
       ['配置', [

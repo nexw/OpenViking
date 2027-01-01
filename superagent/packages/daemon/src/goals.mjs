@@ -4,6 +4,7 @@
 import { randomBytes } from 'node:crypto';
 import { redactSensitive } from './logger.mjs';
 import { fold, kanbanPath, publishKanban, taskMarkdown, verifyKanban } from './ov-kanban.mjs';
+import { executeTasksCommand } from './task-commands.mjs';
 
 const DEFAULT_TURNS = 5;
 const LIMIT_REASON = '已用完本批轮数。';
@@ -323,7 +324,7 @@ export class GoalBoard {
         const previous = [latest.reason, latest.question];
         const context = latest.question || (latest.status === 'blocked' ? latest.reason : '');
         if (answer || context) {
-          latest.decisions.push(`${when(this.now())} ${context ? line(context) + ' → ' : ''}${line(answer) || `/goal ${action}`}`);
+          latest.decisions.push(`${when(this.now())} ${context ? line(context) + ' → ' : ''}${line(answer) || action}`);
         }
         latest.status = 'active';
         latest.question = latest.reason = '';
@@ -631,19 +632,11 @@ export class GoalBoard {
   }
 }
 
-const LABELS = { proposed: '待确认建议', open: '待办', active: '推进中', paused: '已暂停', needs_user: '等待答复', blocked: '受阻', done: '已完成', cancelled: '已取消' };
-const HELP = [
-  '/goal add [--rounds 5] <目标和验收条件>  创建并立即推进，每批 1–50 轮',
-  '/goal todo [--rounds 5] <目标和验收条件>  收入待办池，稍后启动',
-  '/goal  查看列表，/goal t1 查看详情',
-  '/goal start t1 [--rounds 5] [说明]  启动待办或建议，/goal approve t1  收入待办',
-  '/goal pause t1  暂停，/goal resume t1 [补充说明]  恢复',
-  '/goal answer t1 <答复>  回答后继续',
-  '/goal retry t1  重试同步，/goal cancel t1  取消或驳回',
-].join('\n');
+export const GOAL_LABELS = { proposed: '待确认建议', open: '待办', active: '推进中', paused: '已暂停', needs_user: '等你答复', blocked: '受阻', done: '已完成', cancelled: '已取消' };
+const TASKS_REDIRECT = '已合并到 /tasks。发 /tasks 查看全部任务，发 /tasks <编号> 查看验收条件、进展和操作入口。';
 
 function heading(goal) {
-  const state = goal.syncError ? '同步受阻' : LABELS[goal.status] + (goal.pending ? '（同步中）' : '');
+  const state = goal.syncError ? '同步受阻' : GOAL_LABELS[goal.status] + (goal.pending ? '（同步中）' : '');
   return `${goal.id} · ${state} · ${goal.turns}/${goal.until} 轮　${goal.title}`;
 }
 
@@ -662,7 +655,7 @@ function goalNotice(goal, sync) {
   return text.length > 3000 ? text.slice(0, 3000).toWellFormed() + '\n…后文已省略，完整内容保留在详情里。' : text;
 }
 
-function goalConfirmation(goal, action) {
+export function goalConfirmation(goal, action) {
   if (goal.syncError) return goalNotice(goal, true);
   if (action === 'retry') return '正在重新同步进度。';
   if (goal.status === 'active') {
@@ -677,18 +670,36 @@ function goalConfirmation(goal, action) {
   return goalNotice(goal, false);
 }
 
-export function goalText(goal) {
-  const problem = {
+export function goalErrorMessage(code) {
+  const messages = {
+    goal_not_found: '找不到这个任务。',
+    goal_stale: '任务状态已变化，请先刷新后再试。',
+    goal_state: '当前状态不支持此操作，请先查看任务详情。',
+    goal_sensitive: '请去掉密钥、凭证或控制字符再提交。',
+    worker_unavailable: '当前 Worker 不可用，请检查 /worker 设置。',
+    goal_identity: '实例标识或 OpenViking 身份配置无效，请检查实例配置。',
+    goal_storage: '请先检查 OpenViking 连接和同步状态。',
+    invalid_goal: '请检查参数，目标或答复最长 3000 字。',
+  };
+  return messages[code] ?? TASKS_REDIRECT;
+}
+
+export function goalSyncMessage(code) {
+  return {
     goal_conflict: '看板内容已被改动或移除，未覆盖。请先核对原文件。',
     goal_identity: 'OpenViking 连接身份或实例已改变，请检查配置。',
     goal_storage: '暂时无法同步到 OpenViking。',
-  }[goal.syncError];
-  const command = problem ? `${problem} 处理后执行 /goal retry ${goal.id}`
-    : goal.status === 'proposed' ? `/goal start ${goal.id} 开始推进 · /goal approve ${goal.id} 收入待办 · /goal cancel ${goal.id} 驳回`
-      : goal.status === 'open' ? `/goal start ${goal.id} [补充说明]`
-        : goal.status === 'needs_user' ? `/goal answer ${goal.id} <答复>`
-          : ['blocked', 'paused'].includes(goal.status) ? `/goal resume ${goal.id} [补充说明]`
-            : goal.status === 'active' ? `/goal pause ${goal.id}` : '';
+  }[code] ?? '';
+}
+
+export function goalText(goal) {
+  const problem = goalSyncMessage(goal.syncError);
+  const command = problem ? `${problem} 处理后执行 /tasks retry ${goal.id}`
+    : goal.status === 'proposed' ? `/tasks start ${goal.id} 开始推进 · /tasks approve ${goal.id} 收入待办 · /tasks stop ${goal.id} 驳回`
+      : goal.status === 'open' ? `/tasks start ${goal.id} [补充说明]`
+        : goal.status === 'needs_user' ? `/tasks answer ${goal.id} <答复>`
+          : ['blocked', 'paused'].includes(goal.status) ? `/tasks resume ${goal.id} [补充说明]`
+            : goal.status === 'active' ? `/tasks pause ${goal.id}` : '';
   // Keep the question, action and OV address visible even for a long draft.
   const detail = [
     goal.question || goal.reason || goal.result,
@@ -698,48 +709,47 @@ export function goalText(goal) {
     goal.objective !== goal.title ? goal.objective : '',
   ].filter(Boolean).join('\n');
   const excerpt = detail.length > 3000
-    ? detail.slice(0, 3000).toWellFormed() + '\n…完整内容见 Web Console 的「目标」。' : detail;
+    ? detail.slice(0, 3000).toWellFormed() + '\n…完整内容保留在 OpenViking 文件中。' : detail;
   return [heading(goal), excerpt, command, goal.uri].filter(Boolean).join('\n');
 }
 
-export async function executeGoalCommand({ arg }, { board, owner, event }) {
-  if (!owner || event?.chatType !== 'p2p') return { ok: false, text: '只有已认证的 owner 可以在私聊中管理目标。' };
-  if (!board) return { ok: false, text: '目标功能需要启用 workers 调度和 OpenViking 工具。' };
+export async function executeGoalCommand({ arg }, { board, owner, event, tasks = null, connectors = null, now = Date.now() }) {
+  if (!owner || event?.chatType !== 'p2p') return { ok: false, noCard: true, text: '只有已认证的 owner 可以在私聊中管理多轮任务。' };
+  if (!board) return { ok: false, noCard: true, text: '多轮任务功能需要启用 workers 调度和 OpenViking 工具。' };
+  const targetTasks = tasks ?? board.tasks;
+  const taskConnectors = connectors ?? { isOwner: () => true };
+  const taskEvent = { ...event, senderType: event?.senderType ?? 'user' };
+  // Standalone /goal list and detail cards are retired: redirect to /tasks.
   if (!arg || arg.toLowerCase() === 'list') {
-    const goals = board.list();
-    const more = goals.length > 20 ? `其余 ${goals.length - 20} 个目标可在 Web Console 中查看。` : '';
-    const list = goals.length ? goals.slice(0, 20).map(heading).join('\n') : '暂无目标。';
-    return { ok: true, text: [list, more, HELP].filter(Boolean).join('\n\n') };
+    if (targetTasks) return executeTasksCommand({ name: 'tasks', arg: '' }, { event: taskEvent, connectors: taskConnectors, tasks: targetTasks, now });
+    return { ok: true, noCard: true, text: TASKS_REDIRECT };
   }
-  if (arg.toLowerCase() === 'help') return { ok: true, text: HELP };
+  if (arg.toLowerCase() === 'help') return { ok: true, noCard: true, text: TASKS_REDIRECT };
   const show = /^(?:show\s+)?(t\d{1,6})$/i.exec(arg);
   if (show) {
-    const row = board.row(show[1].toLowerCase());
-    return row ? { ok: true, text: goalText(board.view(row)) } : { ok: false, text: '找不到这个目标。' };
+    const id = show[1].toLowerCase();
+    const row = board.row(id);
+    if (!row) return { ok: false, noCard: true, text: '找不到这个任务。' };
+    if (targetTasks) return executeTasksCommand({ name: 'tasks', arg: id }, { event: taskEvent, connectors: taskConnectors, tasks: targetTasks, now });
+    return { ok: true, noCard: true, text: goalText(board.view(row)) };
   }
   const add = /^(?:add|create)\s+([\s\S]+)$/i.exec(arg);
   const todo = /^(?:todo|backlog)\s+([\s\S]+)$/i.exec(arg);
   const command = /^(approve|start|pause|resume|answer|retry|cancel)\s+(t\d{1,6})(?:\s+([\s\S]+))?$/i.exec(arg);
-  if (!add && !todo && !command) return { ok: false, text: HELP };
+  if (!add && !todo && !command) return { ok: false, noCard: true, text: TASKS_REDIRECT };
   const action = add ? { action: 'create' } : todo ? { action: 'create', status: 'open' } : { action: command[1].toLowerCase(), id: command[2].toLowerCase() };
   const value = add ? add[1] : todo ? todo[1] : command[3];
   if (value) {
     const rounds = /^--rounds\s+(\d{1,2})(?:\s+([\s\S]+))?$/.exec(value);
-    if (value.startsWith('--rounds') && !rounds) return { ok: false, text: HELP };
+    if (value.startsWith('--rounds') && !rounds) return { ok: false, noCard: true, text: TASKS_REDIRECT };
     if (rounds) action.limit = Number(rounds[1]);
     const text = rounds ? rounds[2] : value;
     if (text) action.text = text;
   }
   try {
-    return { ok: true, text: goalConfirmation(await board.apply(action), action.action) };
+    return { ok: true, noCard: true, text: goalConfirmation(await board.apply(action), action.action) };
   } catch (error) {
     if (!(error instanceof GoalError)) throw error;
-    const messages = {
-      goal_not_found: '找不到这个目标。', goal_state: '当前状态不支持此操作，请先查看目标详情。',
-      goal_sensitive: '请去掉密钥、凭证或控制字符再提交。', worker_unavailable: '当前 Worker 不可用，请检查 /worker 设置。',
-      goal_identity: '实例标识或 OpenViking 身份配置无效，请检查实例配置。',
-      goal_storage: '请先检查 OpenViking 连接和同步状态。', invalid_goal: `请检查参数，目标或答复最长 3000 字。\n${HELP}`,
-    };
-    return { ok: false, text: messages[error.code] ?? HELP };
+    return { ok: false, noCard: true, text: goalErrorMessage(error.code) };
   }
 }

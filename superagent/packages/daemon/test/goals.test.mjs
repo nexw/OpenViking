@@ -142,7 +142,6 @@ function setup(t, { slots = 1 } = {}) {
   return { get board() { return board; }, get tasks() { return tasks; }, store, service, client, db, turns, notices, command, report, finish, boot, add, inbound, timerEvent, routerGoal, owner, workspace };
 }
 
-test('owner starts a private OV Kanban goal, keeps its worker and closes only with evidence', async (t) => {
 test('ordinary confirmations describe the deliverable and reserve management details for requests', () => {
   const policy = assembleConversationPolicy({ scheduler: 'workers' });
   assert.match(policy, /briefly confirm only the deliverable/);
@@ -150,6 +149,36 @@ test('ordinary confirmations describe the deliverable and reserve management det
   assert.doesNotMatch(policy, /confirm the created goal ID and turn budget/);
 });
 
+test('/goal list and detail redirect into /tasks without standalone /goal cards, and help points to /tasks', async (t) => {
+  const s = setup(t);
+  for (const input of ['/goal', '/goal list']) {
+    const result = await s.command(input);
+    assert.equal(result.ok, true);
+    assert.match(result.text, /^还没有后台任务。/);
+    assert.equal(result.card, undefined);
+  }
+  const todo = await s.command('/goal todo --rounds 4 验证发布');
+  assert.equal(todo.ok, true);
+  assert.equal(todo.noCard, true);
+  assert.equal(todo.text, '已记下“验证发布”，还没开始。');
+  const overview = await s.command('/goal');
+  assert.equal(overview.ok, true);
+  assert.equal(overview.card.header.title.content, '后台任务');
+  assert.match(overview.text, /待办[\s\S]*t1 待办「验证发布」[\s\S]*多轮 0\/4 轮/);
+  assert.doesNotMatch(JSON.stringify(overview.card), /\/goal/);
+  const detail = await s.command('/goal t1');
+  assert.equal(detail.ok, true);
+  assert.equal(detail.card.header.title.content, 't1「验证发布」');
+  assert.match(detail.text, /验收条件：[\s\S]*验证发布/);
+  assert.doesNotMatch(detail.text, /\/goal/);
+  const help = await s.command('/goal help');
+  assert.equal(help.ok, true);
+  assert.equal(help.noCard, true);
+  assert.match(help.text, /已合并到 \/tasks/);
+  assert.deepEqual(await s.command('/goal unknown'), { ok: false, noCard: true, text: help.text });
+});
+
+test('owner starts a private OV Kanban goal, keeps its worker and closes only with evidence', async (t) => {
   const s = setup(t);
   assert.equal((await s.command('/goal add private', false)).ok, false);
   assert.equal((await s.command('/goal add private', true, 'group')).ok, false);
@@ -158,7 +187,8 @@ test('ordinary confirmations describe the deliverable and reserve management det
   assert.equal(s.board.list().length, 0);
   const created = await s.command('/goal add --rounds 3 发布 "A": 版本\n检查文档');
   assert.equal(created.text, '开始处理“发布 "A": 版本 检查文档”。');
-  assert.match((await s.command('/goal t1')).text, /t1.*0\/3/);
+  assert.equal(created.noCard, true);
+  assert.match((await s.command('/goal t1')).text, /t1「[\s\S]*0\/3 轮/);
   await settle();
   const [goal] = s.board.list();
   const md = () => s.client.files.get(goal.uri).content;
@@ -197,9 +227,10 @@ test('routine messages carry just the question and result while explicit details
   assert.equal(s.service.connectors.calls.at(-1).input.content.text, question);
   assert.match(s.turns.at(-1).prompt, /stand alone/);
   const detail = (await s.command('/goal show t1')).text;
-  for (const part of ['t1', '2/5 轮', question, 'private next step', '12 passing tests', '/goal answer t1', 'viking://']) {
+  for (const part of ['t1', '2/5 轮', question, 'private next step', '12 passing tests', '/tasks answer t1', 'viking://']) {
     assert.ok(detail.includes(part), part);
   }
+  assert.doesNotMatch(detail, /\/goal/);
   await s.command('/goal answer t1 可以');
   await settle();
   const draft = '两种卡片都已验证。\n[查看报告](https://example.org/report)';
@@ -214,11 +245,11 @@ test('approval and external blockers stop the loop. Only an explicit answer reop
   await s.finish({ state: 'needs_user', question: 'Which target?' });
   assert.equal(s.turns.length, 1);
   assert.equal(s.notices[0].text, 'Which target?');
-  assert.match((await s.command('/goal t1')).text, /Which target\?[\s\S]*\/goal answer/);
+  assert.match((await s.command('/goal t1')).text, /Which target\?[\s\S]*\/tasks answer/);
   assert.equal((await s.command('/goal resume t1')).ok, false);
   assert.equal((await s.command('/goal answer t1')).ok, false);
   assert.throws(() => s.tasks.route('t1', [{ seq: 12 }], 'owner'), /Only the owner/);
-  assert.deepEqual(await s.command('/goal answer t1 staging only'), { ok: true, text: '收到，按你的答复继续。' });
+  assert.deepEqual(await s.command('/goal answer t1 staging only'), { ok: true, noCard: true, text: '收到，按你的答复继续。' });
   await settle();
   assert.match(s.turns[1].prompt, /Which target\? → staging only/);
   await s.finish({ state: 'blocked', summary: 'internal build log', draft: '构建还没结束，暂时无法验证。' });
@@ -432,10 +463,12 @@ test('queued budgeted steps yield to other work and pause while queued', async (
   await s.command('/goal resume t1');
   await settle();
   assert.equal(s.turns[2].task.id, 't1');
-  const stop = executeTasksCommand(parseCommand('/tasks stop t1'), {
+  const stop = await executeTasksCommand(parseCommand('/tasks stop t1'), {
     event: { chatType: 'p2p', senderType: 'user' }, connectors: { isOwner: () => true }, tasks: s.tasks,
   });
-  assert.match(stop.text, /已取消目标 t1/);
+  assert.equal(stop.ok, true);
+  assert.equal(stop.noCard, true);
+  assert.match(stop.text, /已取消/);
   await s.finish(null);
   assert.equal(s.board.current('t1').status, 'cancelled');
 });
@@ -503,7 +536,7 @@ test('an offline board retains the write. A different authenticated identity can
   assert.equal(s.turns.length, 1);
   await assert.rejects(s.board.apply({ action: 'pause', id: 't1', revision: 0 }), { code: 'goal_stale' });
   await assert.rejects(s.board.apply({ action: 'pause', id: 't1', uri: 'viking://resources/public' }), { code: 'invalid_goal' });
-  await assert.rejects(s.service.call('task', { action: 'stop', task_id: 't1' }, { authority: 'router' }), /private goal/);
+  await assert.rejects(s.service.call('task', { action: 'stop', task_id: 't1' }, { authority: 'router' }), /private multi-turn task/);
 });
 
 test('server-side version conflicts and invalid versions stop the worker without retrying an unconditional overwrite', async (t) => {

@@ -103,7 +103,7 @@ test('owner chat → automatic steps → authenticated console answer → same O
   assert.equal(status.tasks.waiting, 0);
   assert.equal(status.tasks.waitingPreview, null);
   send('status', '/goal t2');
-  await mock.waitForReply(/\/goal resume t2/, 10_000);
+  await mock.waitForReply(/\/tasks resume t2/, 10_000);
   send('cancel', '/goal cancel t2');
   await mock.waitFor(() => mock.daemon.goals.current('t2').status === 'cancelled');
   assert.equal((await api.goals()).goals.find(({ id }) => id === 't2').status, 'cancelled');
