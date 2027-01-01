@@ -106,7 +106,7 @@ Send these slash commands in a direct chat with your agent:
 - `/help` — list available commands
 - `/status` — inspect runtime, model, and session status
 - `/worker` — see preferences for new worker tasks, fallback runtime, and slot usage in the owner's direct chat
-- `/goal add <objective and acceptance criteria>` — advance a [multi-step goal](docs/ov-kanban.md) in verified steps (or describe a complex multi-step objective directly to the agent in the owner's direct chat). Review it with `/goal` or under **Goals** in the Console.
+- `/tasks` — inspect background tasks and private multi-turn goals (or describe outcome-dependent multi-step work directly to the agent in the owner's direct chat; see [OV Kanban goals](docs/ov-kanban.md)). `/goal` redirects list and detail views into `/tasks`, and the Console's **Goals** page shows the full board.
 - `/model` and `/effort` — inspect or switch model settings
 - `/new` — start a new session
 
